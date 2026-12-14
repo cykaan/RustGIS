@@ -160,10 +160,12 @@ fn attrs(item: &Node) -> Vec<Value> {
     let date = ["pubDate", "updated", "published", "date"].iter().find_map(|k| child_text(item, k));
     let id = child_text(item, "guid").or_else(|| child_text(item, "id"));
     // Every category, in order and once each: an item filed under several keeps them all.
+    // The set answers "seen before?" in one lookup, so an item with many categories stays linear.
     let mut categories: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for c in item.children().filter(|c| c.is_element() && local(c) == "category") {
         if let Some(term) = c.attribute("term").map(|t| t.trim().to_string()).or_else(|| Some(text_of(&c))).filter(|t| !t.is_empty())
-            && !categories.contains(&term)
+            && seen.insert(term.clone())
         {
             categories.push(term);
         }
