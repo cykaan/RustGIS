@@ -141,15 +141,34 @@ fn place(item: &Node, lost_holes: &mut usize, excess_points: &mut usize) -> std:
 
 const FIELDS: [&str; 6] = ["title", "link", "description", "date", "id", "category"];
 
+/// A `link`'s address: Atom's `href`, or RSS's text.
+fn link_of(l: &Node) -> Option<String> {
+    l.attribute("href").map(str::to_string).or_else(|| Some(text_of(l)).filter(|t| !t.is_empty()))
+}
+
 /// An item's attributes, from RSS or Atom elements.
 fn attrs(item: &Node) -> Vec<Value> {
-    let link =
-        child(item, "link").and_then(|l| l.attribute("href").map(str::to_string).or_else(|| Some(text_of(&l)).filter(|t| !t.is_empty())));
+    // An Atom entry can list several links (`self`, `edit`, `enclosure`, `related`): its page is
+    // the `alternate` one, which is also what a link without `rel` means; any link otherwise.
+    let links: Vec<Node> = item.children().filter(|c| c.is_element() && local(c) == "link").collect();
+    let link = links
+        .iter()
+        .filter(|l| l.attribute("rel").is_none_or(|r| r.trim().eq_ignore_ascii_case("alternate")))
+        .find_map(link_of)
+        .or_else(|| links.iter().find_map(link_of));
     let desc = child_text(item, "description").or_else(|| child_text(item, "summary")).or_else(|| child_text(item, "content"));
     let date = ["pubDate", "updated", "published", "date"].iter().find_map(|k| child_text(item, k));
     let id = child_text(item, "guid").or_else(|| child_text(item, "id"));
-    let category = child(item, "category")
-        .and_then(|c| c.attribute("term").map(str::to_string).or_else(|| Some(text_of(&c)).filter(|t| !t.is_empty())));
+    // Every category, in order and once each: an item filed under several keeps them all.
+    let mut categories: Vec<String> = Vec::new();
+    for c in item.children().filter(|c| c.is_element() && local(c) == "category") {
+        if let Some(term) = c.attribute("term").map(|t| t.trim().to_string()).or_else(|| Some(text_of(&c))).filter(|t| !t.is_empty())
+            && !categories.contains(&term)
+        {
+            categories.push(term);
+        }
+    }
+    let category = (!categories.is_empty()).then(|| categories.join("; "));
     [child_text(item, "title"), link, desc, date, id, category].into_iter().map(|v| v.map(Value::Text).unwrap_or_default()).collect()
 }
 
@@ -279,6 +298,31 @@ mod tests {
         let rep = &layers[0].1;
         assert_eq!(rep.skipped, 1);
         assert!(rep.messages.iter().any(|m| m.contains("1 items have no place")));
+    }
+
+    /// An Atom entry's page is its `alternate` link, not the first one listed (`self`, `edit`),
+    /// and an item filed under several categories keeps them all.
+    #[test]
+    fn the_page_link_and_every_category_are_kept() {
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom" xmlns:georss="http://www.georss.org/georss">
+<entry><title>Quake</title><link rel="self" href="https://x.org/feed/1.atom"/><link rel="enclosure" href="https://x.org/1.kml"/>
+<link rel="alternate" href="https://x.org/event/1"/><category term="Past Hour"/><category term="Magnitude 4"/><category term="Past Hour"/>
+<georss:point>45 -110</georss:point></entry>
+<entry><title>Only self</title><link rel="self" href="https://x.org/feed/2.atom"/><georss:point>46 -110</georss:point></entry>
+</feed>"#;
+        let layers = read("q.atom", atom.as_bytes()).unwrap();
+        let points = &layers[0].0;
+        assert_eq!(points.features[0].attrs[1], Value::Text("https://x.org/event/1".into()));
+        assert_eq!(points.features[0].attrs[5], Value::Text("Past Hour; Magnitude 4".into()));
+        // With no page link, the one link there is still kept.
+        assert_eq!(points.features[1].attrs[1], Value::Text("https://x.org/feed/2.atom".into()));
+        assert_eq!(points.features[1].attrs[5], Value::Null);
+        // RSS: the link is the element's text, and a lone category is as before.
+        let rss = r#"<rss xmlns:georss="http://www.georss.org/georss"><channel><item><title>A</title><link>https://x.org/a</link>
+<category>Roads</category><georss:point>45 -110</georss:point></item></channel></rss>"#;
+        let layers = read("a.rss", rss.as_bytes()).unwrap();
+        assert_eq!(layers[0].0.features[0].attrs[1], Value::Text("https://x.org/a".into()));
+        assert_eq!(layers[0].0.features[0].attrs[5], Value::Text("Roads".into()));
     }
 
     #[test]
