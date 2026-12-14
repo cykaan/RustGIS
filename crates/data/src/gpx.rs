@@ -70,10 +70,14 @@ const POINT_ELEMENTS: [&str; 7] = ["name", "ele", "time", "desc", "cmt", "sym", 
 const LINE_ELEMENTS: [&str; 5] = ["name", "desc", "cmt", "type", "number"];
 
 /// Counts, by where they were and their name, the child elements of `n` that aren't in `kept` and
-/// so are left out of what is read: `extensions`, `link`, `hdop` and the like.
+/// so are left out of what is read: `extensions`, `link`, `hdop` and the like. Each name counts once
+/// for `n`, however often it repeats there, so the count is of points, routes or tracks.
 fn count_left_out(n: &Node, place: &'static str, kept: &[&str], left_out: &mut std::collections::BTreeMap<(&'static str, String), usize>) {
-    for c in n.children().filter(|c| c.is_element() && !kept.contains(&local(c))) {
-        *left_out.entry((place, local(&c).to_string())).or_default() += 1;
+    let mut names: Vec<&str> = n.children().filter(|c| c.is_element() && !kept.contains(&local(c))).map(|c| local(&c)).collect();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        *left_out.entry((place, name.to_string())).or_default() += 1;
     }
 }
 
@@ -190,9 +194,11 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
     for (ti, t) in children(&gpx, "trk").enumerate() {
         let mut parts = Vec::new();
         let mut count = 0;
+        // A segment's details are the track's: said only when the track is kept.
+        let mut track_left_out = std::collections::BTreeMap::new();
         for (si, seg) in children(&t, "trkseg").enumerate() {
             let mut part = Vec::new();
-            count_left_out(&seg, "track segment", &["trkpt"], &mut left_out);
+            count_left_out(&seg, "track segment", &["trkpt"], &mut track_left_out);
             for p in children(&seg, "trkpt") {
                 let Some(c) = coord(&p) else {
                     skipped += 1;
@@ -217,6 +223,9 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
             let mut track_kept = LINE_ELEMENTS.to_vec();
             track_kept.push("trkseg");
             count_left_out(&t, "track", &track_kept, &mut left_out);
+            for (k, v) in track_left_out {
+                *left_out.entry(k).or_default() += v;
+            }
             tracks.push_next(Some(Geometry::Line(parts)), line_attrs(&t, count));
         }
     }
@@ -437,6 +446,23 @@ mod tests {
         );
         // The waypoint off the globe is skipped and said as such, not also as left-out details.
         assert_eq!(report.skipped, 1);
+        // Two links on one waypoint are one waypoint; a segment of a track left out whole is
+        // said with the track, not as details.
+        let xml = br#"<gpx><wpt lat="1" lon="1"><link href="a"/><link href="b"/></wpt>
+  <trk><trkseg><extensions><x/></extensions><trkpt lat="1" lon="1"/></trkseg></trk></gpx>"#;
+        let layers = read("w.gpx", xml).unwrap();
+        let said: Vec<_> = layers[0].1.messages.iter().map(|m| (m.as_str(), m.loss)).collect();
+        assert_eq!(
+            said,
+            [
+                (
+                    "w: 1 GPX track segment with fewer than two usable points was left out of tracks; its point remains in track points",
+                    Some(crate::loss::LossCode::DroppedGeometry)
+                ),
+                ("w: GPX details this reader doesn't keep were left out: link on 1 waypoint", Some(crate::loss::LossCode::DroppedElement)),
+                ("w: 1 point, route or track without usable geometry was skipped", Some(crate::loss::LossCode::DroppedFeature)),
+            ]
+        );
         // Everything read and nothing else: no notice.
         let clean = read("clean.gpx", GPX.as_bytes()).unwrap();
         assert!(clean.iter().all(|(_, r)| r.messages.iter().all(|m| m.loss != Some(crate::loss::LossCode::DroppedElement))));
