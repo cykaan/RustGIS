@@ -110,9 +110,14 @@ fn place_in(n: &Node, lost_holes: &mut usize, excess_points: &mut usize) -> std:
     }
 }
 
+/// Whether an element is one of the GML geometries [`gml_place`] reads.
+fn is_gml_geometry(n: &Node) -> bool {
+    n.is_element() && matches!(local(n), "Point" | "LineString" | "Polygon" | "Envelope")
+}
+
 /// The GML geometries inside a `where` that [`gml_place`] reads, in order.
 fn gml_geometries<'a, 'i>(n: &Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
-    n.descendants().filter(|d| d.is_element() && matches!(local(d), "Point" | "LineString" | "Polygon" | "Envelope"))
+    n.descendants().filter(is_gml_geometry)
 }
 
 /// The place a GML geometry gives, counting as [`place`] does.
@@ -465,11 +470,12 @@ fn place_element<'a, 'input>(item: &Node<'a, 'input>) -> Option<Node<'a, 'input>
 
 /// Names what the element a place is read from, `n`, holds beside it, for `record`: in a `geo:Point`,
 /// an altitude and the like, or another latitude or longitude; in a `where`, the geometries after
-/// the first that aren't the same place. The holes and pairs the place itself lost are counted as it
-/// is read ([`place`]). Text of their own, which neither has a use for, is named too.
+/// the first that aren't the same place and any other sibling element beside it; in a simple place,
+/// any populated child element. The holes and pairs the place itself lost are counted as it is read
+/// ([`place`]). Text of their own in `Point` or `where`, which neither has a use for, is named too.
 fn beside_place<'a>(n: &Node<'a, '_>, at: &Geometry, record: &mut impl FnMut(Cow<'a, str>)) {
     let name = local(n);
-    if matches!(name, "Point" | "where") && n.children().any(|t| t.is_text() && t.text().is_some_and(|t| !t.trim().is_empty())) {
+    if matches!(name, "Point" | "where") && n.children().any(|t| t.is_text() && t.text().is_some_and(filled)) {
         record(Cow::Owned(format!("text inside {name}")));
     }
     match name {
@@ -478,26 +484,47 @@ fn beside_place<'a>(n: &Node<'a, '_>, at: &Geometry, record: &mut impl FnMut(Cow
             let long = if child_text(n, "long").is_some() { "long" } else { "lon" };
             let read = [child(n, "lat"), child(n, long)];
             for c in n.children().filter(|c| c.is_element() && holds_something(c) && !read.contains(&Some(*c))) {
-                let name = local(&c);
-                if !matches!(name, "lat" | "long" | "lon") {
-                    record(Cow::Owned(format!("{name} inside Point")));
+                let child_name = local(&c);
+                if !matches!(child_name, "lat" | "long" | "lon") {
+                    record(Cow::Owned(format!("{child_name} inside Point")));
                 } else if !says_place(&c, at) {
-                    record(Cow::Owned(format!("second {name} inside Point")));
+                    record(Cow::Owned(format!("second {child_name} inside Point")));
                 }
             }
         }
         "where" => {
-            let mut geometries = gml_geometries(n);
-            let Some(first) = geometries.next() else { return };
+            let Some(first) = gml_geometries(n).next() else { return };
             let own = first.range();
-            for g in geometries.filter(|g| !own.contains(&g.range().start) && holds_something(g)) {
+            // Scan extra geometries through [`walk`] so candidates under `xsi:nil` or nested items
+            // are excluded while keeping the first-geometry selection identical to [`place_in`].
+            let mut extra_geoms = Vec::new();
+            walk(*n, 0, &mut |d| {
+                if is_gml_geometry(&d) && !own.contains(&d.range().start) && holds_something(&d) {
+                    extra_geoms.push(d);
+                }
+                false
+            });
+            for g in extra_geoms {
                 let (mut holes, mut excess) = (0, 0);
                 if gml_place(&g, &mut holes, &mut excess).as_ref() != Ok(at) || holes + excess > 0 {
                     record(Cow::Owned(format!("second {} inside where", local(&g))));
                 }
             }
+            for c in n.children().filter(|c| {
+                c.is_element()
+                    && !is_gml_geometry(c)
+                    && !c.range().contains(&own.start)
+                    && holds_something(c)
+                    && !walk(*c, 0, &mut |d| is_gml_geometry(&d) && holds_something(&d))
+            }) {
+                record(Cow::Owned(format!("{} inside where", local(&c))));
+            }
         }
-        _ => {}
+        _ => {
+            for c in n.children().filter(|c| c.is_element() && holds_something(c)) {
+                record(Cow::Owned(format!("{} inside {name}", local(&c))));
+            }
+        }
     }
 }
 
@@ -1055,6 +1082,10 @@ mod tests {
             [(Some(LossCode::DroppedElement), "second Point inside where on 1 item".into())]
         );
         assert_eq!(inside(&(at("45 -110") + line)), [(Some(LossCode::DroppedElement), "second LineString inside where on 1 item".into())]);
+        assert_eq!(
+            inside(&(at("45 -110") + "<gml:name>Paris</gml:name>")),
+            [(Some(LossCode::DroppedElement), "name inside where on 1 item".into())]
+        );
         assert_eq!(inside(&(at("45 -110") + "stray")), [(Some(LossCode::DroppedElement), "text inside where on 1 item".into())]);
         assert_eq!(
             inside(&polygon(&hole("1 x"))),
@@ -1065,9 +1096,26 @@ mod tests {
             at("45 -110") + " ",
             at("45 -110") + &at("45.0 -110"),
             at("45 -110") + "<gml:Point/>",
+            at("45 -110") + "<gml:name/>",
+            format!("<gml:MultiPoint><gml:pointMember>{}</gml:pointMember></gml:MultiPoint>", at("45 -110")),
+            at("45 -110") + &format!(r#"<wrapper xsi:nil="true">{}</wrapper>"#, at("46 -111")),
+            at("45 -110") + &format!("<item><title>in</title><georss:where>{}</georss:where></item>", at("46 -111")),
             polygon(&hole("1 1 1 2 2 2 1 1")),
         ] {
             assert!(inside(&clean).is_empty(), "{clean}: {:?}", inside(&clean));
+        }
+
+        // Simple GeoRSS places report populated child elements and stay silent on empty or nil ones.
+        assert_eq!(
+            said(r#"<georss:point>45 -71<georss:elev unit="m"/></georss:point>"#),
+            [(Some(LossCode::DroppedElement), "elev inside point on 1 item".into())]
+        );
+        for clean in [
+            "<georss:point>45 -71</georss:point>",
+            "<georss:point>45 -71<georss:elev/></georss:point>",
+            r#"<georss:point>45 -71<georss:elev xsi:nil="true" unit="m"/></georss:point>"#,
+        ] {
+            assert!(said(clean).is_empty(), "{clean}: {:?}", said(clean));
         }
     }
 
