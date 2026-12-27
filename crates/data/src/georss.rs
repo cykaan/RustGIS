@@ -466,22 +466,23 @@ fn place_element<'a, 'input>(item: &Node<'a, 'input>) -> Option<Node<'a, 'input>
 /// Names what the element a place is read from, `n`, holds beside it, for `record`: in a `geo:Point`,
 /// an altitude and the like, or another latitude or longitude; in a `where`, the geometries after
 /// the first that aren't the same place. The holes and pairs the place itself lost are counted as it
-/// is read ([`place`]).
+/// is read ([`place`]). Text of their own, which neither has a use for, is named too.
 fn beside_place<'a>(n: &Node<'a, '_>, at: &Geometry, record: &mut impl FnMut(Cow<'a, str>)) {
-    match local(n) {
+    let name = local(n);
+    if matches!(name, "Point" | "where") && n.children().any(|t| t.is_text() && t.text().is_some_and(|t| !t.trim().is_empty())) {
+        record(Cow::Owned(format!("text inside {name}")));
+    }
+    match name {
         "Point" => {
-            let mut seen: HashSet<&str> = HashSet::new();
-            for c in n.children().filter(|c| c.is_element() && holds_something(c)) {
+            // The two [`w3c_point`] reads: the pairs past the first in them are counted there.
+            let long = if child_text(n, "long").is_some() { "long" } else { "lon" };
+            let read = [child(n, "lat"), child(n, long)];
+            for c in n.children().filter(|c| c.is_element() && holds_something(c) && !read.contains(&Some(*c))) {
                 let name = local(&c);
                 if !matches!(name, "lat" | "long" | "lon") {
                     record(Cow::Owned(format!("{name} inside Point")));
                 } else if !says_place(&c, at) {
-                    // `lon` beside a `long` is another longitude.
-                    let axis = if name == "lat" { "lat" } else { "long" };
-                    let which = if seen.insert(axis) { "" } else { "second " };
-                    record(Cow::Owned(format!("{which}{name} inside Point")));
-                } else {
-                    seen.insert(if name == "lat" { "lat" } else { "long" });
+                    record(Cow::Owned(format!("second {name} inside Point")));
                 }
             }
         }
@@ -554,7 +555,9 @@ fn count_left_out<'a>(item: &Node<'a, '_>, at: &Geometry, picked: &Picked<'a, '_
             let first = first_places.insert(name);
             let reads = placed.map_or(w3c_read.contains(&name), |p| p == name);
             if reads && first {
-                beside_place(&c, at, &mut record);
+                if holds_something(&c) {
+                    beside_place(&c, at, &mut record);
+                }
                 continue;
             }
             if !holds_something(&c) {
@@ -1015,17 +1018,31 @@ mod tests {
     fn details_inside_the_place_read_are_said() {
         let said = |place: &str| -> Vec<String> {
             let xml = format!(
-                r#"<rss xmlns:georss="g" xmlns:gml="m" xmlns:geo="w"><channel><item><title>t</title>{place}</item></channel></rss>"#
+                r#"<rss xmlns:georss="g" xmlns:gml="m" xmlns:geo="w" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><channel><item><title>t</title>{place}</item></channel></rss>"#
             );
             let layers = read("w.rss", xml.as_bytes()).unwrap();
             let lead = "w: GeoRSS details this reader doesn't keep were left out: ";
-            layers[0].1.messages.texts().map(|m| m.strip_prefix(lead).unwrap_or(m).to_string()).collect()
+            let named = |m: &crate::loss::Note| match m.as_str().strip_prefix(lead) {
+                Some(details) => {
+                    assert_eq!(m.loss, Some(crate::loss::LossCode::DroppedElement), "{details}");
+                    details.to_string()
+                }
+                None => m.as_str().to_string(),
+            };
+            layers[0].1.messages.iter().map(named).collect()
         };
         let point = |inside: &str| said(&format!("<geo:Point><geo:lat>45</geo:lat><geo:long>-110</geo:long>{inside}</geo:Point>"));
         assert_eq!(point("<geo:alt>9</geo:alt>"), ["alt inside Point on 1 item"]);
         assert_eq!(point("<geo:lat>46</geo:lat>"), ["second lat inside Point on 1 item"]);
         assert_eq!(point("<geo:lon>-111</geo:lon>"), ["second lon inside Point on 1 item"]);
-        for clean in ["", "<geo:alt/>", "<geo:lat>45.0</geo:lat>", "<geo:lon>-110</geo:lon>"] {
+        assert_eq!(point("stray"), ["text inside Point on 1 item"]);
+        // the pairs past the first are said once, as before
+        let pairs = said("<geo:Point><geo:lat>1 2</geo:lat><geo:long>3 4</geo:long></geo:Point>");
+        assert!(pairs.len() == 1 && !pairs[0].contains("inside Point"), "{pairs:?}");
+        // an element that says it is nil loses nothing
+        let nil = said(r#"<geo:Point xsi:nil="true"><geo:lat>45</geo:lat><geo:long>-110</geo:long><geo:alt>9</geo:alt></geo:Point>"#);
+        assert!(nil.is_empty(), "{nil:?}");
+        for clean in ["", " ", "<geo:alt/>", "<geo:lat>45.0</geo:lat>", "<geo:lon>-110</geo:lon>"] {
             assert!(point(clean).is_empty(), "{clean}: {:?}", point(clean));
         }
 
@@ -1041,6 +1058,7 @@ mod tests {
         };
         assert_eq!(inside(&(at("45 -110") + &at("46 -111"))), ["second Point inside where on 1 item"]);
         assert_eq!(inside(&(at("45 -110") + line)), ["second LineString inside where on 1 item"]);
+        assert_eq!(inside(&(at("45 -110") + "stray")), ["text inside where on 1 item"]);
         assert_eq!(inside(&polygon(&hole("1 x"))), ["1 hole in a polygon was unreadable and left out"]);
         for clean in [at("45 -110"), at("45 -110") + &at("45.0 -110"), at("45 -110") + "<gml:Point/>", polygon(&hole("1 1 1 2 2 2 1 1"))] {
             assert!(inside(&clean).is_empty(), "{clean}: {:?}", inside(&clean));
