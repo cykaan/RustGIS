@@ -236,7 +236,9 @@ fn arc(x1: f64, y1: f64, x2: f64, y2: f64, from: f64, to: f64) -> Option<Geometr
     }
     let (cx, cy, rx, ry) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0, (x2 - x1).abs() / 2.0, (y2 - y1).abs() / 2.0);
     // An end before the start is past the right side; whole turns (0 to 360) are all of it.
-    let turn = (to.rem_euclid(360.0) - from.rem_euclid(360.0)).rem_euclid(360.0);
+    // Subtract first when finite so decimal full turns (0.1 to 360.1) do not lose precision in rem_euclid.
+    let diff = to - from;
+    let turn = if diff.is_finite() { diff.rem_euclid(360.0) } else { (to.rem_euclid(360.0) - from.rem_euclid(360.0)).rem_euclid(360.0) };
     let turn = if turn == 0.0 { 360.0 } else { turn };
     let steps = (1..72).find(|n| f64::from(*n) * 5.0 >= turn).unwrap_or(72);
     let line: Vec<Coord> = (0..=steps)
@@ -673,6 +675,7 @@ mod tests {
     fn arcs_are_read_as_lines() {
         // Each with where it starts, passes at its middle and ends, and its number of points.
         let half = std::f64::consts::FRAC_1_SQRT_2;
+        let tenth = 0.1_f64.to_radians();
         let cases = [
             ("Arc 0 0 4 2 0 90", [(4.0, 1.0), (2.0 + 2.0 * half, 1.0 + half), (2.0, 2.0)], 19),
             // The box's corners in the other order are the same box.
@@ -680,8 +683,17 @@ mod tests {
             // Past the right side.
             ("Arc 0 0 4 2 270 90", [(2.0, 0.0), (4.0, 1.0), (2.0, 2.0)], 37),
             ("Arc 0 0 4 2 0 360", [(4.0, 1.0), (0.0, 1.0), (4.0, 1.0)], 73),
-            // A whole turn apart, not equal.
+            // A whole turn apart, not equal (whole and decimal angles alike).
             ("Arc 0 0 4 2 90 450", [(2.0, 2.0), (2.0, 0.0), (2.0, 2.0)], 73),
+            (
+                "Arc 0 0 4 2 0.1 360.1",
+                [
+                    (2.0 + 2.0 * tenth.cos(), 1.0 + tenth.sin()),
+                    (2.0 - 2.0 * tenth.cos(), 1.0 - tenth.sin()),
+                    (2.0 + 2.0 * tenth.cos(), 1.0 + tenth.sin()),
+                ],
+                73,
+            ),
             // Angles a file shouldn't have are bounded too.
             ("Arc 0 0 4 2 -90 3600000090", [(2.0, 0.0), (4.0, 1.0), (2.0, 2.0)], 37),
         ];

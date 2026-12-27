@@ -893,7 +893,7 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
     };
     mapinfo("MapInfo: an unreadable object", "Point 0 0\nPoint 1 1\n", "Point 0 0\nPoint 1 x\n", "1\n2\n", Said("couldn't be read"));
     mapinfo(
-        "MapInfo: an arc without a length",
+        "MapInfo: an arc with equal angles",
         "Arc 0 0 2 2 0 90\n",
         "Arc 0 0 2 2 90 90\n",
         "1\n",
