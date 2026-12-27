@@ -185,6 +185,8 @@ GeoTIFF tile layer's `#scaled=1`, or a saved step that adds or switches one so),
 set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
 `shared-item-remote` (a shared item published to a server, such as a GeoLens dataset, whose
 `remote` holds the dataset key every publish of it sends, which an older reader would save without),
+`shared-item-map` (a shared item of a whole map published to a server, whose `remote` lists each
+layer's dataset key, which an older reader would save without),
 `blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -235,7 +237,9 @@ needs nothing.
 The `model-layer-lists` capability protects array inputs on multi-layer step ports, wired
 names containing a semicolon and tool results feeding multi-layer ports. A result can inherit
 a semicolon from its source or get one at run time. Older runners split one such name into
-several layers. A text list of ordinary names still needs no capability.
+several layers. The same capability protects a literal such as `" %1 "` on a single-layer
+port because older converters trim it and connect the first step instead. A text list of
+ordinary names still needs no capability.
 
 Every capability a saved command can need, except `table-export-order` (no tool node runs
 `share.exportTable`), also reads a `model.run` whose `graph` is given inline, in a saved task step,
