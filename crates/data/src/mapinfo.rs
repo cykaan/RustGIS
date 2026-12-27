@@ -99,18 +99,12 @@ fn coordsys(w: &[String]) -> std::result::Result<Option<Crs>, String> {
 }
 
 /// The multipliers and displacements of a `Transform` clause's words: x, y, x, y. A zero leaves its
-/// part alone, as the format says, and so does one that isn't given. `None` when one isn't a number.
+/// part alone, as the format says. `None` when they aren't four numbers.
 fn transform(w: &[String]) -> Option<[f64; 4]> {
     let given = w.join(" ");
-    let mut parts = [0.0; 4];
-    let mut numbers = given.split([',', ' ']).filter(|n| !n.is_empty());
-    for (part, number) in parts.iter_mut().zip(&mut numbers) {
-        *part = number.parse().ok().filter(|n: &f64| n.is_finite())?;
-    }
-    if given.trim().is_empty() || numbers.next().is_some() {
-        return None;
-    }
-    let [mx, my, dx, dy] = parts;
+    let numbers: Option<Vec<f64>> =
+        given.split([',', ' ']).filter(|n| !n.is_empty()).map(|n| n.parse().ok().filter(|n: &f64| n.is_finite())).collect();
+    let [mx, my, dx, dy] = <[f64; 4]>::try_from(numbers?).ok()?;
     let times = |m: f64| if m == 0.0 { 1.0 } else { m };
     Some([times(mx), times(my), dx, dy])
 }
@@ -439,9 +433,23 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     }
     // The file's coordinates become the ones its `CoordSys` is about.
     if let Some([mx, my, dx, dy]) = moved {
-        for g in geoms.iter_mut().flatten() {
+        let mut too_far = 0usize;
+        for g in &mut geoms {
             crate::progress::check()?;
-            g.for_each_coord_mut(|c| *c = Coord::new(c.x * mx + dx, c.y * my + dy));
+            let Some(shape) = g else { continue };
+            shape.for_each_coord_mut(|c| *c = Coord::new(c.x * mx + dx, c.y * my + dy));
+            // The file's numbers are finite; what the clause makes of them may not be.
+            if !shape.is_finite() {
+                *g = None;
+                too_far += 1;
+            }
+        }
+        if too_far > 0 {
+            let s = if too_far == 1 { "object was kept as a row" } else { "objects were kept as rows" };
+            report.messages.push(crate::loss::Note::loss(
+                DroppedGeometry,
+                format!("{too_far} MapInfo {s} without geometry: the Transform clause gives coordinates too large to hold"),
+            ));
         }
     }
     let fields: Vec<Field> = columns.iter().map(|(n, t)| Field::new(n.clone(), *t)).collect();
@@ -717,11 +725,26 @@ mod tests {
             assert_eq!((at, last), (point, end), "{clause}");
             assert!(report.messages.is_empty(), "{clause}: {:?}", report.messages);
         }
-        for clause in ["Transform -1,x,0,0", "Transform", "Transform 1,1,0,0,5"] {
+        for clause in ["Transform -1,x,0,0", "Transform", "Transform -1", "Transform 1,2", "Transform 1,2,3", "Transform 1,1,0,0,5"] {
             let (at, _, report) = read(clause);
             assert_eq!(at, (71.0, 42.0), "{clause}");
             assert_eq!(report.messages.iter().map(|m| m.loss).collect::<Vec<_>>(), [Some(crate::loss::LossCode::AssumedCrs)], "{clause}");
         }
+    }
+
+    /// A multiplier that takes a coordinate past what an `f64` holds loses that geometry, said once.
+    #[test]
+    fn a_transform_past_the_largest_number_is_said() {
+        let mif = "Transform 1e308,1,0,0\nColumns 1\n id Integer\nData\nPoint 71 42\nPoint 0 1\n";
+        let (ds, report) = read(mif, Some("1\n2\n"), "t").unwrap();
+        assert_eq!(ds.features[0].geometry, None);
+        assert_eq!(ds.features[0].attrs, [Value::Int(1)]);
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(0.0, 1.0))));
+        assert_eq!(
+            report.messages.texts().collect::<Vec<_>>(),
+            ["1 MapInfo object was kept as a row without geometry: the Transform clause gives coordinates too large to hold"]
+        );
+        assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedGeometry));
     }
 
     #[test]
