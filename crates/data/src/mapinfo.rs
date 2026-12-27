@@ -1,6 +1,6 @@
 //! MapInfo Interchange Format: a `.mif` file (header, columns and objects) with its `.mid` file
 //! (one row of attributes per object). Points, lines, polylines, regions (holes found by
-//! nesting), rectangles and ellipses are read; text and arcs are kept as rows without geometry.
+//! nesting), rectangles, ellipses and arcs are read; text is kept as rows without geometry.
 //!
 //! The `CoordSys` clause gives the coordinate system: longitude/latitude, or Transverse Mercator,
 //! Lambert Conformal Conic, Albers or Mercator by their parameters, converted to
@@ -226,6 +226,27 @@ fn ellipse(x1: f64, y1: f64, x2: f64, y2: f64) -> Geometry {
     Geometry::Polygon(vec![vec![ring]])
 }
 
+/// The part of the ellipse in a box from the angle `from` to `to` (degrees, counterclockwise from
+/// the right), as a line with a point every 5° at most, like [`ellipse`]. None when they are the
+/// same angle, which leaves nothing to draw.
+fn arc(x1: f64, y1: f64, x2: f64, y2: f64, from: f64, to: f64) -> Option<Geometry> {
+    if from == to {
+        return None;
+    }
+    let (cx, cy, rx, ry) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0, (x2 - x1).abs() / 2.0, (y2 - y1).abs() / 2.0);
+    // An end before the start is past the right side; whole turns (0 to 360) are all of it.
+    let turn = (to - from).rem_euclid(360.0);
+    let turn = if turn == 0.0 { 360.0 } else { turn };
+    let steps = (1..72).find(|n| f64::from(*n) * 5.0 >= turn).unwrap_or(72);
+    let line = (0..=steps)
+        .map(|i| {
+            let a = (from.rem_euclid(360.0) + turn * f64::from(i) / f64::from(steps)).to_radians();
+            Coord::new(cx + rx * a.cos(), cy + ry * a.sin())
+        })
+        .collect();
+    Some(Geometry::Line(vec![line]))
+}
+
 /// How many blank lines `text` holds at its start, from `at`: line endings with nothing before
 /// them. The second half of the `\r\n` that ended the line before isn't one.
 fn blank_lines(text: &str, at: usize) -> usize {
@@ -431,11 +452,13 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
                 Some((region(vec![r]), i + 5 + usize::from(kw == "ROUNDRECT")))
             })(),
             "ELLIPSE" => (|| Some((Some(ellipse(num(i + 1)?, num(i + 2)?, num(i + 3)?, num(i + 4)?)), i + 5)))(),
-            // Kept as rows without geometry.
             "ARC" => {
-                arcs += 1;
-                Some((None, i + 7))
+                // One without two different angles stays a row without geometry.
+                let g = (|| arc(num(i + 1)?, num(i + 2)?, num(i + 3)?, num(i + 4)?, num(i + 5)?, num(i + 6)?))();
+                arcs += usize::from(g.is_none());
+                Some((g, i + 7))
             }
+            // Kept as rows without geometry.
             "TEXT" => {
                 texts += 1;
                 Some((None, i + 6))
@@ -643,12 +666,43 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
 mod tests {
     use super::*;
 
+    /// An arc is the part of its box's ellipse between its angles, counterclockwise from the right.
+    #[test]
+    fn arcs_are_read_as_lines() {
+        // Each with where it starts, passes at its middle and ends, and its number of points.
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let cases = [
+            ("Arc 0 0 4 2 0 90", [(4.0, 1.0), (2.0 + 2.0 * half, 1.0 + half), (2.0, 2.0)], 19),
+            // The box's corners in the other order are the same box.
+            ("Arc 4 2 0 0 0 90", [(4.0, 1.0), (2.0 + 2.0 * half, 1.0 + half), (2.0, 2.0)], 19),
+            // Past the right side.
+            ("Arc 0 0 4 2 270 90", [(2.0, 0.0), (4.0, 1.0), (2.0, 2.0)], 37),
+            ("Arc 0 0 4 2 0 360", [(4.0, 1.0), (0.0, 1.0), (4.0, 1.0)], 73),
+            // Angles a file shouldn't have are bounded too.
+            ("Arc 0 0 4 2 -90 3600000090", [(2.0, 0.0), (4.0, 1.0), (2.0, 2.0)], 37),
+        ];
+        for (object, places, points) in cases {
+            let mif = format!("Columns 1\nid Integer\nData\n{object}\n    Pen (1,2,0)\nPoint 9 9\n");
+            let (ds, report) = read(&mif, Some("7\n8\n"), "arc").unwrap();
+            let Some(Geometry::Line(parts)) = &ds.features[0].geometry else {
+                panic!("{object}: {:?}", ds.features[0].geometry);
+            };
+            assert_eq!((parts.len(), parts[0].len()), (1, points), "{object}");
+            for (at, (x, y)) in [0, points / 2, points - 1].into_iter().zip(places) {
+                let c = parts[0][at];
+                assert!((c.x - x).abs() < 1e-9 && (c.y - y).abs() < 1e-9, "{object}: {c:?} at {at}, not {x} {y}");
+            }
+            assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(9.0, 9.0))));
+            assert!(report.messages.is_empty(), "{object}: {:?}", report.messages);
+        }
+    }
+
     /// The retained object and MID row stay aligned when geometry or one component is omitted.
     #[test]
     fn omitted_geometry_is_said() {
         let cases = [
             (
-                "Arc 0 0 2 2 0 90",
+                "Arc 0 0 2 2 90 90",
                 "1 MapInfo arc object was kept as a row without geometry",
                 "2 MapInfo arc objects were kept as rows without geometry",
                 None,
