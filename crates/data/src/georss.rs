@@ -1016,29 +1016,23 @@ mod tests {
     /// a part of the geometry read, whose lost holes are counted as holes.
     #[test]
     fn details_inside_the_place_read_are_said() {
-        let said = |place: &str| -> Vec<String> {
+        use crate::loss::LossCode;
+        let said = |place: &str| -> Vec<(Option<LossCode>, String)> {
             let xml = format!(
                 r#"<rss xmlns:georss="g" xmlns:gml="m" xmlns:geo="w" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><channel><item><title>t</title>{place}</item></channel></rss>"#
             );
             let layers = read("w.rss", xml.as_bytes()).unwrap();
             let lead = "w: GeoRSS details this reader doesn't keep were left out: ";
-            let named = |m: &crate::loss::Note| match m.as_str().strip_prefix(lead) {
-                Some(details) => {
-                    assert_eq!(m.loss, Some(crate::loss::LossCode::DroppedElement), "{details}");
-                    details.to_string()
-                }
-                None => m.as_str().to_string(),
-            };
-            layers[0].1.messages.iter().map(named).collect()
+            layers[0].1.messages.iter().map(|m| (m.loss, m.as_str().strip_prefix(lead).unwrap_or(m.as_str()).to_string())).collect()
         };
         let point = |inside: &str| said(&format!("<geo:Point><geo:lat>45</geo:lat><geo:long>-110</geo:long>{inside}</geo:Point>"));
-        assert_eq!(point("<geo:alt>9</geo:alt>"), ["alt inside Point on 1 item"]);
-        assert_eq!(point("<geo:lat>46</geo:lat>"), ["second lat inside Point on 1 item"]);
-        assert_eq!(point("<geo:lon>-111</geo:lon>"), ["second lon inside Point on 1 item"]);
-        assert_eq!(point("stray"), ["text inside Point on 1 item"]);
+        assert_eq!(point("<geo:alt>9</geo:alt>"), [(Some(LossCode::DroppedElement), "alt inside Point on 1 item".into())]);
+        assert_eq!(point("<geo:lat>46</geo:lat>"), [(Some(LossCode::DroppedElement), "second lat inside Point on 1 item".into())]);
+        assert_eq!(point("<geo:lon>-111</geo:lon>"), [(Some(LossCode::DroppedElement), "second lon inside Point on 1 item".into())]);
+        assert_eq!(point("stray"), [(Some(LossCode::DroppedElement), "text inside Point on 1 item".into())]);
         // the pairs past the first are said once, as before
         let pairs = said("<geo:Point><geo:lat>1 2</geo:lat><geo:long>3 4</geo:long></geo:Point>");
-        assert!(pairs.len() == 1 && !pairs[0].contains("inside Point"), "{pairs:?}");
+        assert!(pairs.len() == 1 && pairs[0].0 == Some(LossCode::DroppedGeometry) && !pairs[0].1.contains("inside Point"), "{pairs:?}");
         // an element that says it is nil loses nothing
         let nil = said(r#"<geo:Point xsi:nil="true"><geo:lat>45</geo:lat><geo:long>-110</geo:long><geo:alt>9</geo:alt></geo:Point>"#);
         assert!(nil.is_empty(), "{nil:?}");
@@ -1056,11 +1050,23 @@ mod tests {
                 "<gml:Polygon><gml:exterior><gml:LinearRing><gml:posList>0 0 0 4 4 4 0 0</gml:posList></gml:LinearRing></gml:exterior>{hole}</gml:Polygon>"
             )
         };
-        assert_eq!(inside(&(at("45 -110") + &at("46 -111"))), ["second Point inside where on 1 item"]);
-        assert_eq!(inside(&(at("45 -110") + line)), ["second LineString inside where on 1 item"]);
-        assert_eq!(inside(&(at("45 -110") + "stray")), ["text inside where on 1 item"]);
-        assert_eq!(inside(&polygon(&hole("1 x"))), ["1 hole in a polygon was unreadable and left out"]);
-        for clean in [at("45 -110"), at("45 -110") + &at("45.0 -110"), at("45 -110") + "<gml:Point/>", polygon(&hole("1 1 1 2 2 2 1 1"))] {
+        assert_eq!(
+            inside(&(at("45 -110") + &at("46 -111"))),
+            [(Some(LossCode::DroppedElement), "second Point inside where on 1 item".into())]
+        );
+        assert_eq!(inside(&(at("45 -110") + line)), [(Some(LossCode::DroppedElement), "second LineString inside where on 1 item".into())]);
+        assert_eq!(inside(&(at("45 -110") + "stray")), [(Some(LossCode::DroppedElement), "text inside where on 1 item".into())]);
+        assert_eq!(
+            inside(&polygon(&hole("1 x"))),
+            [(Some(LossCode::DroppedRing), "1 hole in a polygon was unreadable and left out".into())]
+        );
+        for clean in [
+            at("45 -110"),
+            at("45 -110") + " ",
+            at("45 -110") + &at("45.0 -110"),
+            at("45 -110") + "<gml:Point/>",
+            polygon(&hole("1 1 1 2 2 2 1 1")),
+        ] {
             assert!(inside(&clean).is_empty(), "{clean}: {:?}", inside(&clean));
         }
     }
