@@ -404,10 +404,16 @@ impl GpkgSource {
         // of its own in every row; the rows are numbered as they are read otherwise.
         let mut numbered = false;
         // Neither way gives an order to fetch rows in, so such a layer is read by a scan.
-        let keyless = pk.is_none() && conn.prepare(&format!("SELECT rowid FROM {}", quote(&table))).is_err();
+        // Any other failure fails the open, rather than numbering rows that have a key.
+        let keyless = pk.is_none()
+            && match conn.prepare(&format!("SELECT rowid FROM {}", quote(&table))) {
+                Ok(_) => false,
+                Err(e) if e.to_string().contains("no such column: rowid") => true,
+                Err(e) => return Err(err(e)),
+            };
         if keyless {
             let first = fields.first().filter(|f| f.ty == FieldType::Integer && first_column.as_ref() == Some(&f.name));
-            if first.is_some_and(|f| holds_keys(&conn, &table, &f.name)) {
+            if first.map(|f| holds_keys(&conn, &table, &f.name)).transpose().map_err(err)?.unwrap_or(false) {
                 pk = Some(fields.remove(0).name);
             } else {
                 numbered = true;
@@ -850,7 +856,8 @@ impl GpkgSource {
     fn select_list_of(&self, fields: &[Field]) -> String {
         let key = match &self.pk {
             Some(pk) => quote(pk),
-            None if self.numbered => "row_number() OVER ()".into(),
+            // The scan that reads the rows counts them, and gives each its number.
+            None if self.numbered => "0".into(),
             None => "rowid".into(),
         };
         let mut cols = vec![key, quote(&self.geom)];
@@ -1105,8 +1112,10 @@ impl FeatureSource for GpkgSource {
                     Sampler::new(limit)
                 };
                 crate::progress::begin(self.progress_total());
+                let mut number = 0;
                 while let Some(r) = rows.next().map_err(err)? {
                     crate::progress::step(1)?;
+                    number += 1;
                     // With an extent, the envelope in the geometry's header says whether the row
                     // matches before anything is decoded; without an envelope, only the decoded
                     // geometry can, so the match is counted after it.
@@ -1124,7 +1133,12 @@ impl FeatureSource for GpkgSource {
                         continue;
                     }
                     match self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut out)? {
-                        Row::Feature(f, part) if known || sample.wants() => sample.keep((f, part)),
+                        Row::Feature(mut f, part) if known || sample.wants() => {
+                            if self.numbered {
+                                f.id = number;
+                            }
+                            sample.keep((f, part));
+                        }
                         Row::Feature(..) | Row::Skip => {}
                         Row::Bad => out.skipped += 1,
                     }
@@ -1424,6 +1438,7 @@ impl GpkgSource {
         let holds = workspace.is_some() && !guarded && statement_memory_holds(conn, &self.table)?;
         let mut asked_statement: Option<usize> = None;
         let mut part_kept = 0usize;
+        let mut number = 0;
         loop {
             if let Some(budget) = &budget {
                 let room = room_for_row(budget, row_bound)?;
@@ -1460,6 +1475,7 @@ impl GpkgSource {
                 }
             };
             crate::progress::step(1)?;
+            number += 1;
             let decoder = if let Some(check) = workspace {
                 let st = r.as_ref();
                 let (cells, decoded) = feature_workspace(r, fields, keep_geometry);
@@ -1488,7 +1504,10 @@ impl GpkgSource {
                 0
             };
             match self.feature(r, fields, keep_geometry, false, native.as_ref(), &req, &mut out)? {
-                Row::Feature(f, part) => {
+                Row::Feature(mut f, part) => {
+                    if self.numbered {
+                        f.id = number;
+                    }
                     out.matched += 1;
                     let body = match r.get_ref(1) {
                         Ok(ValueRef::Blob(blob)) if part => split_blob(blob).map(|(_, body)| body),
@@ -1661,12 +1680,11 @@ fn cell_cap(room: usize) -> i32 {
     i32::try_from(room).unwrap_or(SQLITE_LENGTH_MAX)
 }
 
-/// Whether every row of `table` has an integer of its own in `column`, so it can be the key. A
-/// view that can't be read has none: reading it then says why.
-fn holds_keys(conn: &Connection, table: &str, column: &str) -> bool {
+/// Whether every row of `table` has an integer of its own in `column`, so it can be the key.
+fn holds_keys(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     let (table, column) = (quote(table), quote(column));
     let sql = format!("SELECT COUNT(*) = COUNT(DISTINCT {column}) AND total(typeof({column}) != 'integer') = 0 FROM {table}");
-    conn.query_row(&sql, [], |r| r.get(0)).unwrap_or(false)
+    conn.query_row(&sql, [], |r| r.get(0))
 }
 
 /// How to fetch rows of `table` in a scan's order ([`RowOrder`]). Only "no such row" answers a
@@ -2917,6 +2935,7 @@ mod tests {
             ("repeated", "pop, geom, fid"),
             ("missing", "nullif(fid, 2) AS id, geom, pop"),
             ("geometry_first", "geom, fid, pop"),
+            ("broken", "fid, geom, pop"),
         ] {
             writer
                 .execute_batch(&format!(
@@ -2928,7 +2947,11 @@ mod tests {
         }
         // Keys apart from the rows' numbers, so the ids say which were given.
         writer.execute_batch("UPDATE cities SET fid = fid + 10").unwrap();
+        // One whose table is gone fails to open, saying so, and isn't said to have no key.
+        writer.execute_batch("DROP VIEW broken; CREATE VIEW broken AS SELECT fid, geom FROM gone").unwrap();
         drop(writer);
+        let e = GpkgSource::open(&path, Some("broken")).err().unwrap().to_string();
+        assert!(e.contains("no such table"), "{e}");
 
         let around_second = Extent::new(1.5, 1.0, 2.5, 3.0);
         for (name, ids, numbered, fields) in [
@@ -2949,7 +2972,7 @@ mod tests {
             let near = src.read(&Request { extent: Some(around_second), limit: 10, own: None }).unwrap();
             assert_eq!(given(&near), [ids[1]], "{name}");
             let (whole, _) = crate::source::materialize(&src).unwrap();
-            assert_eq!(whole.features.len(), 3, "{name}");
+            assert_eq!(whole.features.iter().map(|f| f.id).collect::<Vec<_>>(), ids, "{name}");
         }
         // The ordinary table beside them reads as before.
         let table = GpkgSource::open(&path, Some("cities")).unwrap();
