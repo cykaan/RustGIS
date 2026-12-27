@@ -412,7 +412,7 @@ impl GpkgSource {
                 Err(e) => return Err(err(e)),
             };
         if keyless {
-            let first = fields.first().filter(|f| f.ty == FieldType::Integer && first_column.as_ref() == Some(&f.name));
+            let first = fields.first().filter(|f| first_column.as_ref() == Some(&f.name));
             if first.map(|f| holds_keys(&conn, &table, &f.name)).transpose().map_err(err)?.unwrap_or(false) {
                 pk = Some(fields.remove(0).name);
             } else {
@@ -2937,8 +2937,9 @@ mod tests {
             ("by_ogc_fid", "fid AS OGC_FID, geom, pop"),
             ("by_rowid", "fid AS rowid, geom, pop"),
             ("repeated", "pop, geom, fid"),
-            ("missing", "nullif(fid, 2) AS id, geom, pop"),
+            ("missing", "nullif(fid, 12) AS id, geom, pop"),
             ("geometry_first", "geom, fid, pop"),
+            ("computed", "fid + 0 AS id, geom, pop"),
             ("broken", "fid, geom, pop"),
         ] {
             writer
@@ -2962,6 +2963,8 @@ mod tests {
             ("by_fid", [11, 12, 13], false, &["pop"][..]),
             ("by_ogc_fid", [11, 12, 13], false, &["pop"]),
             ("by_rowid", [11, 12, 13], false, &["rowid", "pop"]),
+            // An expression's column declares no type: its values say it is a key.
+            ("computed", [11, 12, 13], false, &["pop"]),
             ("repeated", [1, 2, 3], true, &["pop", "fid"]),
             ("missing", [1, 2, 3], true, &["pop"]),
             ("geometry_first", [1, 2, 3], true, &["fid", "pop"]),
