@@ -227,24 +227,26 @@ fn ellipse(x1: f64, y1: f64, x2: f64, y2: f64) -> Geometry {
 }
 
 /// The part of the ellipse in a box from the angle `from` to `to` (degrees, counterclockwise from
-/// the right), as a line with a point every 5° at most, like [`ellipse`]. None when they are the
-/// same angle, which leaves nothing to draw.
+/// the right), as a line with a point every 5° at most, like [`ellipse`]. None when the two are
+/// equal, which leaves nothing to draw (a whole turn apart, they are a whole turn), and when its
+/// numbers are too large to work out.
 fn arc(x1: f64, y1: f64, x2: f64, y2: f64, from: f64, to: f64) -> Option<Geometry> {
     if from == to {
         return None;
     }
     let (cx, cy, rx, ry) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0, (x2 - x1).abs() / 2.0, (y2 - y1).abs() / 2.0);
     // An end before the start is past the right side; whole turns (0 to 360) are all of it.
-    let turn = (to - from).rem_euclid(360.0);
+    let turn = (to.rem_euclid(360.0) - from.rem_euclid(360.0)).rem_euclid(360.0);
     let turn = if turn == 0.0 { 360.0 } else { turn };
     let steps = (1..72).find(|n| f64::from(*n) * 5.0 >= turn).unwrap_or(72);
-    let line = (0..=steps)
+    let line: Vec<Coord> = (0..=steps)
         .map(|i| {
             let a = (from.rem_euclid(360.0) + turn * f64::from(i) / f64::from(steps)).to_radians();
             Coord::new(cx + rx * a.cos(), cy + ry * a.sin())
         })
         .collect();
-    Some(Geometry::Line(vec![line]))
+    // The middle and the radii of a box near the largest number overflow.
+    line.iter().all(|c| c.is_finite()).then(|| Geometry::Line(vec![line]))
 }
 
 /// How many blank lines `text` holds at its start, from `at`: line endings with nothing before
@@ -678,6 +680,8 @@ mod tests {
             // Past the right side.
             ("Arc 0 0 4 2 270 90", [(2.0, 0.0), (4.0, 1.0), (2.0, 2.0)], 37),
             ("Arc 0 0 4 2 0 360", [(4.0, 1.0), (0.0, 1.0), (4.0, 1.0)], 73),
+            // A whole turn apart, not equal.
+            ("Arc 0 0 4 2 90 450", [(2.0, 2.0), (2.0, 0.0), (2.0, 2.0)], 73),
             // Angles a file shouldn't have are bounded too.
             ("Arc 0 0 4 2 -90 3600000090", [(2.0, 0.0), (4.0, 1.0), (2.0, 2.0)], 37),
         ];
@@ -695,6 +699,12 @@ mod tests {
             assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(9.0, 9.0))));
             assert!(report.messages.is_empty(), "{object}: {:?}", report.messages);
         }
+        // Numbers whose sums overflow are never drawn at infinity: a box keeps the row alone.
+        let far = "Columns 1\nid Integer\nData\nArc 1.7e308 0 1.7e308 0 0 90\nArc 0 0 4 2 -1e308 1e308\n";
+        let (ds, report) = read(far, Some("7\n8\n"), "far").unwrap();
+        assert_eq!((ds.features.len(), &ds.features[0].geometry), (2, &None));
+        assert!(matches!(&ds.features[1].geometry, Some(Geometry::Line(l)) if l[0].iter().all(|c| c.is_finite())));
+        assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["1 MapInfo arc object was kept as a row without geometry"]);
     }
 
     /// The retained object and MID row stay aligned when geometry or one component is omitted.
