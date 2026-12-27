@@ -166,8 +166,8 @@ fn region_counted(rings: Vec<Vec<Coord>>, short: &mut usize) -> Option<Geometry>
     (!polys.is_empty()).then_some(Geometry::Polygon(polys))
 }
 
-/// The parts of a collection that are of its first part's kind, as one geometry, and whether it had
-/// others.
+/// The parts of a collection that are of its first read part's kind, as one geometry, and whether it
+/// had others.
 fn first_kind(parts: Vec<Geometry>) -> (Option<Geometry>, bool) {
     let mut others = false;
     let mut parts = parts.into_iter();
@@ -284,12 +284,21 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     let mut error = None;
     let (mut arcs, mut texts, mut short_parts, mut short_rings, mut empty_objects) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut missing_parts = 0usize;
-    // A `Collection`'s parts still to come, and those read.
-    let mut collection: Option<(usize, Vec<Geometry>)> = None;
+    let mut missing_parts_capped = false;
+    let mut add_missing = |left: usize| match missing_parts.checked_add(left) {
+        Some(total) => missing_parts = total,
+        None => {
+            missing_parts = usize::MAX;
+            missing_parts_capped = true;
+        }
+    };
+    // A `Collection`'s parts still to come, those read, and whether a part was dropped as too short.
+    let mut collection: Option<(usize, Vec<Geometry>, bool)> = None;
     let mut mixed_collections = 0usize;
-    let mut finish_collection = |parts: Vec<Geometry>| {
+    let mut finish_collection = |parts: Vec<Geometry>, had_short: bool, empty_objects: &mut usize| {
         let (geometry, others) = first_kind(parts);
         mixed_collections += usize::from(others);
+        *empty_objects += usize::from(geometry.is_none() && had_short);
         geometry
     };
     while i < w.len() {
@@ -300,18 +309,20 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
             continue;
         }
         // A collection ends with its last part, or at an object that can't be one.
-        if let Some((left, parts)) = collection.take_if(|(left, _)| *left == 0 || !matches!(kw.as_str(), "REGION" | "PLINE" | "MULTIPOINT"))
+        if let Some((left, parts, had_short)) =
+            collection.take_if(|(left, _, _)| *left == 0 || !matches!(kw.as_str(), "REGION" | "PLINE" | "MULTIPOINT"))
         {
-            missing_parts = missing_parts.saturating_add(left);
-            geoms.push(finish_collection(parts));
+            add_missing(left);
+            geoms.push(finish_collection(parts, had_short, &mut empty_objects));
         }
         if kw == "COLLECTION"
             && let Some(n) = count(i + 1)
         {
-            collection = Some((n, Vec::new()));
+            collection = Some((n, Vec::new(), false));
             i += 2;
             continue;
         }
+        let short_before = (short_parts, short_rings);
         let r: Option<(Option<Geometry>, usize)> = match kw.as_str() {
             "NONE" => Some((None, i + 1)),
             "POINT" => (|| Some((Some(Geometry::Point(Coord::new(num(i + 1)?, num(i + 2)?))), i + 3)))(),
@@ -332,13 +343,11 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
                     parts.push(pts(j + 1, n)?);
                     j += 1 + 2 * n;
                 }
-                let before = short_parts;
                 parts.retain(|p| {
                     let keep = p.len() >= 2;
                     short_parts += usize::from(!keep);
                     keep
                 });
-                empty_objects += usize::from(parts.is_empty() && short_parts > before);
                 Some(((!parts.is_empty()).then_some(Geometry::Line(parts)), j))
             })(),
             "REGION" => (|| {
@@ -353,9 +362,7 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
                     rings.push(pts(j + 1, n)?);
                     j += 1 + 2 * n;
                 }
-                let before = short_rings;
                 let geometry = region_counted(rings, &mut short_rings);
-                empty_objects += usize::from(geometry.is_none() && short_rings > before);
                 Some((geometry, j))
             })(),
             "RECT" | "ROUNDRECT" => (|| {
@@ -377,12 +384,17 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
         };
         match r {
             Some((g, next)) => {
+                let dropped_short = g.is_none() && (short_parts > short_before.0 || short_rings > short_before.1);
                 match &mut collection {
-                    Some((left, parts)) => {
+                    Some((left, parts, had_short)) => {
                         *left = left.saturating_sub(1);
+                        *had_short |= dropped_short;
                         parts.extend(g);
                     }
-                    None => geoms.push(g),
+                    None => {
+                        empty_objects += usize::from(dropped_short);
+                        geoms.push(g);
+                    }
                 }
                 i = next;
             }
@@ -394,9 +406,9 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
         }
     }
     // One cut short by the end of the file, not by an object in it that can't be read.
-    if let (Some((left, parts)), None) = (collection, &error) {
-        missing_parts = missing_parts.saturating_add(left);
-        geoms.push(finish_collection(parts));
+    if let (Some((left, parts, had_short)), None) = (collection, &error) {
+        add_missing(left);
+        geoms.push(finish_collection(parts, had_short, &mut empty_objects));
     }
     use crate::loss::LossCode::{DroppedGeometry, DroppedRing};
     for (count, one, many, code) in [
@@ -430,17 +442,21 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
             "MapInfo collections kept only their first kind of geometry (points, lines or polygons)",
             DroppedGeometry,
         ),
-        (
-            missing_parts,
-            "or more parts a MapInfo collection says it has aren't in the file",
-            "or more parts MapInfo collections say they have aren't in the file",
-            DroppedGeometry,
-        ),
     ] {
         if count > 0 {
             let subject = if count == 1 { one } else { many };
             report.messages.push(crate::loss::Note::loss(code, format!("{count} {subject}")));
         }
+    }
+    if missing_parts > 0 {
+        let text = if missing_parts_capped {
+            format!("at least {missing_parts} parts MapInfo collections say they have aren't in the file")
+        } else if missing_parts == 1 {
+            "1 part a MapInfo collection says it has isn't in the file".to_string()
+        } else {
+            format!("{missing_parts} parts MapInfo collections say they have aren't in the file")
+        };
+        report.messages.push(crate::loss::Note::loss(DroppedGeometry, text));
     }
     if empty_objects > 0 {
         let subject = if empty_objects == 1 { "object was kept as a row" } else { "objects were kept as rows" };
@@ -611,10 +627,12 @@ mod tests {
                 Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]; 2])),
                 vec![],
             ),
+            (format!("Collection 2\n{region}"), Some(polygon.clone()), vec!["1 part a MapInfo collection says it has isn't in the file"]),
+            // A short part beside a usable one doesn't make the collection an empty object.
             (
-                format!("Collection 2\n{region}"),
+                format!("Collection 2\nPline 1\n0 0\n{region}"),
                 Some(polygon.clone()),
-                vec!["1 or more parts a MapInfo collection says it has aren't in the file"],
+                vec!["1 MapInfo line part with fewer than two coordinates was omitted"],
             ),
         ] {
             for (last, objects) in [(false, format!("{object}Point 9 9\n")), (true, format!("Point 9 9\n{object}"))] {
@@ -622,16 +640,37 @@ mod tests {
                 let (ds, report) = read(&mif, Some("7\n8\n"), "c").unwrap();
                 assert_eq!(ds.features.len(), 2, "{objects}");
                 assert_eq!(ds.features[usize::from(last)].geometry, kept, "{objects}");
+                assert_eq!(ds.features[usize::from(last)].attrs, vec![Value::Int(if last { 8 } else { 7 })], "{objects}");
                 assert_eq!(ds.features[usize::from(!last)].geometry, Some(Geometry::Point(Coord::new(9.0, 9.0))), "{objects}");
+                assert_eq!(ds.features[usize::from(!last)].attrs, vec![Value::Int(if last { 7 } else { 8 })], "{objects}");
                 assert_eq!(report.messages.texts().collect::<Vec<_>>(), said, "{objects}");
                 assert!(report.messages.iter().all(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)));
             }
         }
-        // Counts no file could hold are said, not added past what a number holds.
+        // A collection whose parts are all too short counts as one empty object, not one per part.
+        let mif = "Columns 1\nid Integer\nData\nCollection 2\nPline 1\n0 0\nRegion 1\n2\n0 0\n1 1\nPoint 9 9\n";
+        let (ds, report) = read(mif, Some("7\n8\n"), "c").unwrap();
+        assert_eq!(ds.features.len(), 2);
+        assert!(ds.features[0].geometry.is_none());
+        assert_eq!(ds.features[0].attrs, vec![Value::Int(7)]);
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(9.0, 9.0))));
+        assert_eq!(ds.features[1].attrs, vec![Value::Int(8)]);
+        assert_eq!(
+            report.messages.texts().collect::<Vec<_>>(),
+            [
+                "1 MapInfo line part with fewer than two coordinates was omitted",
+                "1 MapInfo polygon ring with fewer than four coordinates after closure was omitted",
+                "1 MapInfo object was kept as a row without geometry because all its parts or rings were too short",
+            ]
+        );
+        // Counts no file could hold are said as a lower bound, not added past what a number holds.
         let huge = usize::MAX;
         let (ds, report) = read(&format!("Data\nCollection {huge}\nCollection {huge}\nPoint 1 1\n"), None, "c").unwrap();
         assert_eq!(ds.features.len(), 3);
-        assert!(report.messages[0].starts_with(&huge.to_string()), "{:?}", report.messages);
+        assert_eq!(
+            report.messages.texts().collect::<Vec<_>>(),
+            [format!("at least {huge} parts MapInfo collections say they have aren't in the file")]
+        );
         // A part that can't be read is said as the collection.
         let (ds, report) = read(&format!("Data\nPoint 1 1\nCollection 2\n{region}Pline 2 0 x\nPoint 2 2\n"), None, "c").unwrap();
         assert_eq!(ds.features.len(), 1);
