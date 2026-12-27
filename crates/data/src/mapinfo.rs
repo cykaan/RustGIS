@@ -72,7 +72,7 @@ fn coordsys(w: &[String]) -> std::result::Result<Option<Crs>, String> {
         // Longitude/latitude on the datum the clause names. NAD27's is up to some 100 m from WGS
         // 84's; the others are taken as WGS 84, as the WKT reader takes them.
         return match datum {
-            104 | 0 | 157 | 74 | 116 | 33 => Ok(Some(Crs::LonLat)),
+            104 | 0 | 74 | 116 | 33 => Ok(Some(Crs::LonLat)),
             62 => Crs::from_epsg(4267).map(Some).ok_or_else(|| "NAD27 isn't known: longitude/latitude is taken as WGS 84's".into()),
             other => Err(format!("MapInfo datum {other} isn't read: longitude/latitude is taken as WGS 84's")),
         };
@@ -713,10 +713,12 @@ mod tests {
         // NAD27 is tens of metres from WGS 84 there (0.0004 degrees of longitude is 34 m).
         let nad27 = placed(read("Earth Projection 1, 62").0);
         assert!((nad27.x + 100.0).abs() > 3e-4 && (nad27.x + 100.0).abs() < 6e-4, "{nad27:?}");
-        let (ds, report) = read("Earth Projection 1, 28");
-        assert_eq!(ds.held_in, Crs::LonLat);
-        let note = report.messages.iter().find(|m| m.contains("datum 28 isn't read")).unwrap();
-        assert_eq!(note.loss, Some(crate::loss::LossCode::AssumedCrs));
+        for datum in [28, 157] {
+            let (ds, report) = read(&format!("Earth Projection 1, {datum}"));
+            assert_eq!(ds.held_in, Crs::LonLat, "datum {datum}");
+            let note = report.messages.iter().find(|m| m.contains(&format!("datum {datum} isn't read"))).unwrap();
+            assert_eq!(note.loss, Some(crate::loss::LossCode::AssumedCrs), "datum {datum}");
+        }
     }
 
     /// Web Mercator (datum 157) and GDA94 (116) are read, and an `Affine` clause, which moves every
