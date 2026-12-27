@@ -99,7 +99,7 @@ fn coordsys(w: &[String]) -> std::result::Result<Option<Crs>, String> {
 }
 
 /// The multipliers and displacements of a `Transform` clause's words: x, y, x, y. A zero leaves its
-/// part alone, as the format says. `None` when they aren't four numbers.
+/// part alone, as the format says. `None` when they aren't four finite numbers.
 fn transform(w: &[String]) -> Option<[f64; 4]> {
     let given = w.join(" ");
     let numbers: Option<Vec<f64>> =
@@ -706,7 +706,7 @@ mod tests {
     /// A `Transform` clause multiplies, then moves, every coordinate; a zero leaves its part alone.
     #[test]
     fn a_transform_clause_moves_the_coordinates() {
-        let read = |clause: &str| {
+        let read_clause = |clause: &str| {
             let mif =
                 format!("CoordSys Earth Projection 1, 104\n{clause}\nColumns 1\n id Integer\nData\nPoint 71 42\nPline 2 70 40 72 44\n");
             let (ds, report) = read(&mif, Some("1\n2\n"), "t").unwrap();
@@ -721,12 +721,12 @@ mod tests {
             ("Transform 0 0 1 2", (72.0, 44.0), (73.0, 46.0)),
             ("", (71.0, 42.0), (72.0, 44.0)),
         ] {
-            let (at, last, report) = read(clause);
+            let (at, last, report) = read_clause(clause);
             assert_eq!((at, last), (point, end), "{clause}");
             assert!(report.messages.is_empty(), "{clause}: {:?}", report.messages);
         }
         for clause in ["Transform -1,x,0,0", "Transform", "Transform -1", "Transform 1,2", "Transform 1,2,3", "Transform 1,1,0,0,5"] {
-            let (at, _, report) = read(clause);
+            let (at, _, report) = read_clause(clause);
             assert_eq!(at, (71.0, 42.0), "{clause}");
             assert_eq!(report.messages.iter().map(|m| m.loss).collect::<Vec<_>>(), [Some(crate::loss::LossCode::AssumedCrs)], "{clause}");
         }
