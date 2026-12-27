@@ -98,6 +98,23 @@ fn coordsys(w: &[String]) -> std::result::Result<Option<Crs>, String> {
     Crs::custom(CustomCrs { proj4, label, geokeys: Vec::new(), doubles: Vec::new(), ascii: String::new(), wkt: None }).map(Some)
 }
 
+/// The multipliers and displacements of a `Transform` clause's words: x, y, x, y. A zero leaves its
+/// part alone, as the format says, and so does one that isn't given. `None` when one isn't a number.
+fn transform(w: &[String]) -> Option<[f64; 4]> {
+    let given = w.join(" ");
+    let mut parts = [0.0; 4];
+    let mut numbers = given.split([',', ' ']).filter(|n| !n.is_empty());
+    for (part, number) in parts.iter_mut().zip(&mut numbers) {
+        *part = number.parse().ok().filter(|n: &f64| n.is_finite())?;
+    }
+    if given.trim().is_empty() || numbers.next().is_some() {
+        return None;
+    }
+    let [mx, my, dx, dy] = parts;
+    let times = |m: f64| if m == 0.0 { 1.0 } else { m };
+    Some([times(mx), times(my), dx, dy])
+}
+
 /// Even-odd point in ring.
 fn inside(p: Coord, ring: &[Coord]) -> bool {
     let mut c = false;
@@ -190,6 +207,7 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     let mut delimiter = b'\t';
     let mut columns: Vec<(String, FieldType)> = Vec::new();
     let mut crs: Option<Crs> = None;
+    let mut moved: Option<[f64; 4]> = None;
     let data = loop {
         let Some(word) = w.get(i) else { return Err(DataError::Format("not a MIF file (no DATA section)".into())) };
         match word.to_ascii_uppercase().as_str() {
@@ -197,16 +215,27 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
                 delimiter = w.get(i + 1).and_then(|d| d.bytes().next()).unwrap_or(b'\t');
                 i += 2;
             }
-            "COORDSYS" => {
+            clause @ ("COORDSYS" | "TRANSFORM") => {
                 // Up to the next header keyword.
                 let end = (i + 1..w.len())
                     .find(|&j| {
                         matches!(
                             up(j).as_str(),
-                            "COLUMNS" | "DATA" | "TRANSFORM" | "INDEX" | "UNIQUE" | "DELIMITER" | "CHARSET" | "VERSION"
+                            "COLUMNS" | "DATA" | "COORDSYS" | "TRANSFORM" | "INDEX" | "UNIQUE" | "DELIMITER" | "CHARSET" | "VERSION"
                         )
                     })
                     .unwrap_or(w.len());
+                if clause == "TRANSFORM" {
+                    moved = transform(w.get(i + 1..end).unwrap_or_default());
+                    if moved.is_none() {
+                        report.messages.push(crate::loss::Note::loss(
+                            crate::loss::LossCode::AssumedCrs,
+                            "the Transform clause isn't four numbers: coordinates are kept as they are",
+                        ));
+                    }
+                    i = end;
+                    continue;
+                }
                 match coordsys(w.get(i + 1..end).unwrap_or_default()) {
                     Ok(c) => crs = c,
                     // Its coordinates are kept as they are: a system assumed.
@@ -406,6 +435,13 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
         rows = rdr.records().map(|r| r.map(|r| r.iter().map(str::to_string).collect()).unwrap_or_default()).collect();
         if rows.len() != geoms.len() {
             report.messages.push(format!("the .mid has {} rows for {} objects", rows.len(), geoms.len()));
+        }
+    }
+    // The file's coordinates become the ones its `CoordSys` is about.
+    if let Some([mx, my, dx, dy]) = moved {
+        for g in geoms.iter_mut().flatten() {
+            crate::progress::check()?;
+            g.for_each_coord_mut(|c| *c = Coord::new(c.x * mx + dx, c.y * my + dy));
         }
     }
     let fields: Vec<Field> = columns.iter().map(|(n, t)| Field::new(n.clone(), *t)).collect();
@@ -657,6 +693,35 @@ mod tests {
             let _ = read(MIF.get(..cut).unwrap_or(""), Some(MID), "t");
         }
         assert!(read("Data\nRegion 999999999999\n", None, "x").is_ok(), "a huge count is an error message, not an allocation");
+    }
+
+    /// A `Transform` clause multiplies, then moves, every coordinate; a zero leaves its part alone.
+    #[test]
+    fn a_transform_clause_moves_the_coordinates() {
+        let read = |clause: &str| {
+            let mif =
+                format!("CoordSys Earth Projection 1, 104\n{clause}\nColumns 1\n id Integer\nData\nPoint 71 42\nPline 2 70 40 72 44\n");
+            let (ds, report) = read(&mif, Some("1\n2\n"), "t").unwrap();
+            let Some(Geometry::Point(at)) = ds.features[0].geometry else { panic!() };
+            let Some(Geometry::Line(line)) = ds.features[1].geometry.clone() else { panic!() };
+            ((at.x, at.y), (line[0][1].x, line[0][1].y), report)
+        };
+        for (clause, point, end) in [
+            // The format's own example: west longitudes written as positive numbers.
+            ("Transform -1,0,0,0", (-71.0, 42.0), (-72.0, 44.0)),
+            ("Transform -1, 0.5, 10, -1", (-61.0, 20.0), (-62.0, 21.0)),
+            ("Transform 0 0 1 2", (72.0, 44.0), (73.0, 46.0)),
+            ("", (71.0, 42.0), (72.0, 44.0)),
+        ] {
+            let (at, last, report) = read(clause);
+            assert_eq!((at, last), (point, end), "{clause}");
+            assert!(report.messages.is_empty(), "{clause}: {:?}", report.messages);
+        }
+        for clause in ["Transform -1,x,0,0", "Transform", "Transform 1,1,0,0,5"] {
+            let (at, _, report) = read(clause);
+            assert_eq!(at, (71.0, 42.0), "{clause}");
+            assert_eq!(report.messages.iter().map(|m| m.loss).collect::<Vec<_>>(), [Some(crate::loss::LossCode::AssumedCrs)], "{clause}");
+        }
     }
 
     #[test]
