@@ -69,22 +69,18 @@ fn coordsys(w: &[String]) -> std::result::Result<Option<Crs>, String> {
         return Err("a CoordSys with an Affine transformation isn't read: coordinates are kept as they are".into());
     }
     if ty == 1 {
-        // Longitude/latitude on the datum the clause names: NAD27's is up to some 100 m from WGS 84's.
-        let geographic = match datum {
-            104 | 0 | 157 => 4326,
-            74 => 4269,
-            62 => 4267,
-            116 => 4283,
-            // GRS 80 with no datum of its own: MapInfo gives it no shift from WGS 84.
-            33 => 4326,
-            other => return Err(format!("MapInfo datum {other} isn't read: longitude/latitude is taken as WGS 84's")),
+        // Longitude/latitude on the datum the clause names. NAD27's is up to some 100 m from WGS
+        // 84's; the others are taken as WGS 84, as the WKT reader takes them.
+        return match datum {
+            104 | 0 | 157 | 74 | 116 | 33 => Ok(Some(Crs::LonLat)),
+            62 => Crs::from_epsg(4267).map(Some).ok_or_else(|| "NAD27 isn't known: longitude/latitude is taken as WGS 84's".into()),
+            other => Err(format!("MapInfo datum {other} isn't read: longitude/latitude is taken as WGS 84's")),
         };
-        return Ok(Crs::from_epsg(geographic));
     }
     // Web Mercator: WGS 84 coordinates on MapInfo's datum for a sphere.
     if (ty, datum) == (10, 157) {
         let metres = parts.get(2).is_some_and(|u| u.eq_ignore_ascii_case("m"));
-        return if metres && num(3).unwrap_or(0.0) == 0.0 {
+        return if metres && num(3) == Some(0.0) {
             Ok(Some(Crs::WebMercator))
         } else {
             Err("a Web Mercator CoordSys that isn't in metres from Greenwich isn't read: coordinates are kept as they are".into())
@@ -707,7 +703,7 @@ mod tests {
             Some(Geometry::Point(c)) => c,
             ref other => panic!("{other:?}"),
         };
-        for (datum, crs) in [(104, Crs::LonLat), (33, Crs::LonLat), (62, Crs::Epsg(4267)), (74, Crs::Epsg(4269)), (116, Crs::Epsg(4283))] {
+        for (datum, crs) in [(104, Crs::LonLat), (33, Crs::LonLat), (62, Crs::Epsg(4267)), (74, Crs::LonLat), (116, Crs::LonLat)] {
             let (ds, report) = read(&format!("Earth Projection 1, {datum}"));
             assert_eq!(ds.held_in, crs, "datum {datum}");
             assert!(report.messages.is_empty(), "datum {datum}: {:?}", report.messages);
@@ -746,6 +742,9 @@ mod tests {
             "Earth Projection 8, 104, \"m\", 15, 0, 0.9996, 500000, 0 Affine Units \"m\", 1, 0, 1000, 0, 1, 2000",
             "Earth Projection 1, 104 Affine Units \"degree\", 1, 0, 1, 0, 1, 2",
             "Earth Projection 10, 157, \"km\", 0",
+            "Earth Projection 10, 157, \"m\", 9",
+            "Earth Projection 10, 157, \"m\", x",
+            "Earth Projection 10, 157, \"m\"",
         ] {
             let (ds, report) = read(coordsys, "1 2");
             assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1.0, 2.0))));
