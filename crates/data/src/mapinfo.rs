@@ -302,8 +302,8 @@ fn arc(x1: f64, y1: f64, x2: f64, y2: f64, from: f64, to: f64) -> Option<Geometr
     let (start, end) = (from.rem_euclid(360.0), to.rem_euclid(360.0));
     let turn = (end - start).rem_euclid(360.0);
     // Keep decimal full turns (such as 0.1 to 360.1 or 100.1 to 460.1) full despite rem_euclid rounding,
-    // without turning a tiny arc (0 to 1e-12) into a whole turn.
-    let turn = if turn == 0.0 || ((turn < 1e-9 || turn > 360.0 - 1e-9) && (to - from).abs() >= 180.0) { 360.0 } else { turn };
+    // without promoting a tiny forward arc (such as -1e-14 to 0 or 0 to 1e-14) to a whole turn.
+    let turn = if (turn < 1e-9 || turn > 360.0 - 1e-9) && !(to > from && to - from < 180.0) { 360.0 } else { turn };
     let steps = (1..72).find(|n| f64::from(*n) * 5.0 >= turn).unwrap_or(72);
     let mut line: Vec<Coord> = (0..=steps)
         .map(|i| {
@@ -793,6 +793,9 @@ mod tests {
                 [(2.0 + 2.0 * start_280.cos(), 1.0 + start_280.sin()), (2.0 + 2.0 * mid_5.cos(), 1.0 + mid_5.sin()), (2.0, 2.0)],
                 35,
             ),
+            // Tiny forward arcs near 0° stay two points instead of becoming a full ellipse.
+            ("Arc 0 0 4 2 -1e-14 0", [(4.0, 1.0), (4.0, 1.0), (4.0, 1.0)], 2),
+            ("Arc 0 0 4 2 0 1e-14", [(4.0, 1.0), (4.0, 1.0), (4.0, 1.0)], 2),
         ];
         for (object, places, points) in cases {
             let mif = format!("Columns 1\nid Integer\nData\n{object}\n    Pen (1,2,0)\nPoint 9 9\n");
