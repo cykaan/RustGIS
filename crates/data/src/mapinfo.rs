@@ -419,7 +419,7 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
         // before each record are counted from where the record before it ended. Rows past the last
         // object are counted and not kept.
         let mut given = 0usize;
-        let blank = |at: u64| if columns.len() == 1 { usize::try_from(at).map_or(0, |at| blank_lines(mid, at)) } else { 0 };
+        let blank = |at: u64| if columns.len() == 1 { usize::try_from(at).map_or(0, |start| blank_lines(mid, start)) } else { 0 };
         let mut record = csv::StringRecord::new();
         loop {
             crate::progress::check()?;
@@ -646,6 +646,7 @@ mod tests {
             assert_eq!(one(mid), (vec![Value::Int(1), Value::Null, Value::Int(3)], vec![]), "{mid:?}");
         }
         assert_eq!(one("\n\n3\n").0, [Value::Null, Value::Null, Value::Int(3)]);
+        assert_eq!(one("\u{feff}1\n\n3\n").0, [Value::Int(1), Value::Null, Value::Int(3)]);
         assert_eq!(one("1\n\n\n"), (vec![Value::Int(1), Value::Null, Value::Null], vec![]));
         assert_eq!(one("1\n2\n3\n\"\"\n").1, ["the .mid has 4 rows for 3 objects"]);
         assert_eq!(one("1\n2\n3\n\n\n5\n").1, ["the .mid has 6 rows for 3 objects"]);
