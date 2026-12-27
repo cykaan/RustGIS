@@ -177,27 +177,20 @@ fn ellipse(x1: f64, y1: f64, x2: f64, y2: f64) -> Geometry {
     Geometry::Polygon(vec![vec![ring]])
 }
 
-/// The text of a one-column `.mid` with its blank lines written `""`: each is a row whose value is
-/// blank, and the CSV reader passes over a blank line. A blank line inside quotes is text.
-fn blank_rows(mid: &str) -> std::borrow::Cow<'_, str> {
-    let mut quoted = false;
-    let mut out = String::new();
-    // Up to where `mid` is copied, once there is a blank line to change.
-    let (mut copied, mut at) = (0, 0);
-    for line in mid.split_inclusive('\n') {
-        if !quoted && line.trim_end_matches(['\r', '\n']).is_empty() {
-            out.push_str(mid.get(copied..at).unwrap_or_default());
-            out.push_str("\"\"");
-            copied = at;
-        }
-        quoted ^= line.bytes().filter(|b| *b == b'"').count() % 2 == 1;
-        at += line.len();
+/// How many blank lines `text` holds at its start, from `at`: line endings with nothing before
+/// them. The second half of the `\r\n` that ended the line before isn't one.
+fn blank_lines(text: &str, at: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut rest = bytes.get(at..).unwrap_or_default();
+    if at > 0 && bytes.get(at - 1) == Some(&b'\r') {
+        rest = rest.strip_prefix(b"\n").unwrap_or(rest);
     }
-    if copied == 0 && out.is_empty() {
-        return mid.into();
+    let mut lines = 0;
+    while let Some(after) = rest.strip_prefix(b"\r\n").or_else(|| rest.strip_prefix(b"\n")).or_else(|| rest.strip_prefix(b"\r")) {
+        lines += 1;
+        rest = after;
     }
-    out.push_str(mid.get(copied..).unwrap_or_default());
-    out.into()
+    lines
 }
 
 const OBJECTS: &[&str] =
@@ -421,16 +414,34 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     let mut rows: Vec<Vec<String>> = Vec::new();
     if let Some(mid) = mid {
         let mid = mid.trim_start_matches('\u{feff}');
-        let mid = if columns.len() == 1 { blank_rows(mid) } else { mid.into() };
         let mut rdr = csv::ReaderBuilder::new().has_headers(false).flexible(true).delimiter(delimiter).from_reader(mid.as_bytes());
-        // A record the reader rejects stays a row (empty), so the rows after it keep their objects.
-        rows = rdr.records().map(|r| r.map(|r| r.iter().map(str::to_string).collect()).unwrap_or_default()).collect();
-        // Blank lines past the last object end the file; they aren't rows of it.
-        while rows.len() > geoms.len() && rows.last().is_some_and(|r| r.iter().all(String::is_empty)) {
-            rows.pop();
+        // With one column, a blank line is a row with no value, which the reader passes over: those
+        // before each record are counted from where the record before it ended. Rows past the last
+        // object are counted and not kept.
+        let mut given = 0usize;
+        let blank = |at: u64| if columns.len() == 1 { usize::try_from(at).map_or(0, |at| blank_lines(mid, at)) } else { 0 };
+        let mut record = csv::StringRecord::new();
+        loop {
+            crate::progress::check()?;
+            let passed = blank(rdr.position().byte());
+            // A record the reader rejects stays a row (empty), so the rows after it keep their objects.
+            match rdr.read_record(&mut record) {
+                Ok(true) => {}
+                // Blank lines at the end are the last objects' rows; past those they only end the file.
+                Ok(false) => {
+                    given = given.saturating_add(passed.min(geoms.len().saturating_sub(given)));
+                    break;
+                }
+                Err(_) => record.clear(),
+            }
+            given = given.saturating_add(passed).saturating_add(1);
+            rows.resize_with(given.saturating_sub(1).min(geoms.len()), Vec::new);
+            if rows.len() < geoms.len() {
+                rows.push(record.iter().map(str::to_string).collect());
+            }
         }
-        if rows.len() != geoms.len() {
-            report.messages.push(format!("the .mid has {} rows for {} objects", rows.len(), geoms.len()));
+        if given != geoms.len() {
+            report.messages.push(format!("the .mid has {given} rows for {} objects", geoms.len()));
         }
     }
     let fields: Vec<Field> = columns.iter().map(|(n, t)| Field::new(n.clone(), *t)).collect();
@@ -631,10 +642,13 @@ mod tests {
                 report.messages.texts().map(str::to_string).collect::<Vec<_>>(),
             )
         };
-        for mid in ["1\n\n3\n", "1\r\n\r\n3\r\n", "1\n\n3", "1\n\n3\n\n\n"] {
+        for mid in ["1\n\n3\n", "1\r\n\r\n3\r\n", "1\r\r3\r", "1\n\n3", "1\n\n3\n\n\n", "1\n\"\"\n3\n"] {
             assert_eq!(one(mid), (vec![Value::Int(1), Value::Null, Value::Int(3)], vec![]), "{mid:?}");
         }
         assert_eq!(one("\n\n3\n").0, [Value::Null, Value::Null, Value::Int(3)]);
+        assert_eq!(one("1\n\n\n"), (vec![Value::Int(1), Value::Null, Value::Null], vec![]));
+        assert_eq!(one("1\n2\n3\n\"\"\n").1, ["the .mid has 4 rows for 3 objects"]);
+        assert_eq!(one("1\n2\n3\n\n\n5\n").1, ["the .mid has 6 rows for 3 objects"]);
         assert_eq!(one("1\n2\n"), (vec![Value::Int(1), Value::Int(2), Value::Null], vec!["the .mid has 2 rows for 3 objects".into()]));
         // A blank line in quoted text is the text's.
         let (ds, _) = read(&mif("1\n t Char(9)"), Some("\"a\n\nb\"\n\nc\n"), "t").unwrap();
@@ -642,10 +656,18 @@ mod tests {
             (0..3).map(|k| ds.features[k].attrs[0].clone()).collect::<Vec<_>>(),
             [Value::Text("a\n\nb".into()), Value::Null, Value::Text("c".into())]
         );
+        // So is a quote inside text that isn't quoted.
+        let (ds, _) = read(&mif("1\n t Char(9)"), Some("5\" pipe\n\n\"a\n\nb\"\n"), "t").unwrap();
+        assert_eq!(
+            (0..3).map(|k| ds.features[k].attrs[0].clone()).collect::<Vec<_>>(),
+            [Value::Text("5\" pipe".into()), Value::Null, Value::Text("a\n\nb".into())]
+        );
         // With more columns a row holds its delimiters, so a blank line isn't one.
         let (ds, report) = read(&mif("2\n a Integer\n b Integer"), Some("1,2\n\n,\n5,6\n"), "t").unwrap();
         assert_eq!((&ds.features[1].attrs[0], &ds.features[2].attrs[1]), (&Value::Null, &Value::Int(6)));
         assert!(report.messages.is_empty(), "{:?}", report.messages);
+        let (_, report) = read(&mif("2\n a Integer\n b Integer"), Some("1,2\n3,4\n5,6\n,\n"), "t").unwrap();
+        assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["the .mid has 4 rows for 3 objects"]);
     }
 
     #[test]
