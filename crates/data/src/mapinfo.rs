@@ -177,6 +177,29 @@ fn ellipse(x1: f64, y1: f64, x2: f64, y2: f64) -> Geometry {
     Geometry::Polygon(vec![vec![ring]])
 }
 
+/// The text of a one-column `.mid` with its blank lines written `""`: each is a row whose value is
+/// blank, and the CSV reader passes over a blank line. A blank line inside quotes is text.
+fn blank_rows(mid: &str) -> std::borrow::Cow<'_, str> {
+    let mut quoted = false;
+    let mut out = String::new();
+    // Up to where `mid` is copied, once there is a blank line to change.
+    let (mut copied, mut at) = (0, 0);
+    for line in mid.split_inclusive('\n') {
+        if !quoted && line.trim_end_matches(['\r', '\n']).is_empty() {
+            out.push_str(mid.get(copied..at).unwrap_or_default());
+            out.push_str("\"\"");
+            copied = at;
+        }
+        quoted ^= line.bytes().filter(|b| *b == b'"').count() % 2 == 1;
+        at += line.len();
+    }
+    if copied == 0 && out.is_empty() {
+        return mid.into();
+    }
+    out.push_str(mid.get(copied..).unwrap_or_default());
+    out.into()
+}
+
 const OBJECTS: &[&str] =
     &["POINT", "LINE", "PLINE", "REGION", "RECT", "ROUNDRECT", "ELLIPSE", "ARC", "TEXT", "NONE", "MULTIPOINT", "COLLECTION"];
 
@@ -397,13 +420,15 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     // The rows, one per object.
     let mut rows: Vec<Vec<String>> = Vec::new();
     if let Some(mid) = mid {
-        let mut rdr = csv::ReaderBuilder::new()
-            .has_headers(false)
-            .flexible(true)
-            .delimiter(delimiter)
-            .from_reader(mid.trim_start_matches('\u{feff}').as_bytes());
+        let mid = mid.trim_start_matches('\u{feff}');
+        let mid = if columns.len() == 1 { blank_rows(mid) } else { mid.into() };
+        let mut rdr = csv::ReaderBuilder::new().has_headers(false).flexible(true).delimiter(delimiter).from_reader(mid.as_bytes());
         // A record the reader rejects stays a row (empty), so the rows after it keep their objects.
         rows = rdr.records().map(|r| r.map(|r| r.iter().map(str::to_string).collect()).unwrap_or_default()).collect();
+        // Blank lines past the last object end the file; they aren't rows of it.
+        while rows.len() > geoms.len() && rows.last().is_some_and(|r| r.iter().all(String::is_empty)) {
+            rows.pop();
+        }
         if rows.len() != geoms.len() {
             report.messages.push(format!("the .mid has {} rows for {} objects", rows.len(), geoms.len()));
         }
@@ -592,6 +617,35 @@ mod tests {
         assert_eq!(ds.fields[0].ty, FieldType::Double);
         assert_eq!(ds.features.len(), 3);
         assert_eq!(ds.features[2].attrs[1], crate::Value::Text("c".into()));
+    }
+
+    /// A blank line of a one-column `.mid` is a row with no value: passed over, it gave every object
+    /// after it the next one's.
+    #[test]
+    fn a_blank_mid_line_is_a_row() {
+        let mif = |columns: &str| format!("Delimiter \",\"\nColumns {columns}\nData\nPoint 0 0\nPoint 1 1\nPoint 2 2\n");
+        let one = |mid: &str| {
+            let (ds, report) = read(&mif("1\n n Integer"), Some(mid), "t").unwrap();
+            (
+                (0..3).map(|k| ds.features[k].attrs[0].clone()).collect::<Vec<_>>(),
+                report.messages.texts().map(str::to_string).collect::<Vec<_>>(),
+            )
+        };
+        for mid in ["1\n\n3\n", "1\r\n\r\n3\r\n", "1\n\n3", "1\n\n3\n\n\n"] {
+            assert_eq!(one(mid), (vec![Value::Int(1), Value::Null, Value::Int(3)], vec![]), "{mid:?}");
+        }
+        assert_eq!(one("\n\n3\n").0, [Value::Null, Value::Null, Value::Int(3)]);
+        assert_eq!(one("1\n2\n"), (vec![Value::Int(1), Value::Int(2), Value::Null], vec!["the .mid has 2 rows for 3 objects".into()]));
+        // A blank line in quoted text is the text's.
+        let (ds, _) = read(&mif("1\n t Char(9)"), Some("\"a\n\nb\"\n\nc\n"), "t").unwrap();
+        assert_eq!(
+            (0..3).map(|k| ds.features[k].attrs[0].clone()).collect::<Vec<_>>(),
+            [Value::Text("a\n\nb".into()), Value::Null, Value::Text("c".into())]
+        );
+        // With more columns a row holds its delimiters, so a blank line isn't one.
+        let (ds, report) = read(&mif("2\n a Integer\n b Integer"), Some("1,2\n\n,\n5,6\n"), "t").unwrap();
+        assert_eq!((&ds.features[1].attrs[0], &ds.features[2].attrs[1]), (&Value::Null, &Value::Int(6)));
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
     }
 
     #[test]
