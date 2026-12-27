@@ -153,9 +153,16 @@ pub(super) fn read_with_nodata(
     if data.len() != n {
         return Err(bad("fewer values than ncols × nrows"));
     }
-    // Values past the grid the header describes: they are left out, and a header that is wrong would
-    // put every row after the first out of place.
-    let extra = tokens.count();
+    // Values past the grid the header describes are left out: with too small an `ncols` the rows after
+    // the first are shifted, with too small an `nrows` the grid is cut short. Only numbers count, as a
+    // DOS end-of-file byte or a remark after the grid is no value.
+    let mut extra = 0u64;
+    for (i, t) in tokens.enumerate() {
+        if i.is_multiple_of(1024) {
+            crate::progress::check()?;
+        }
+        extra += u64::from(t.parse::<f32>().is_ok());
+    }
     let top = y + dy * h as f64;
     let mut assumed = false;
     let crs = match crs {
@@ -185,7 +192,7 @@ pub(super) fn read_with_nodata(
         let what = if extra == 1 { "1 value past them was".to_string() } else { format!("{extra} values past them were") };
         r.lost.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedCells,
-            format!("the header gives {w} × {h} cells and {what} left out: if ncols or nrows is wrong, the grid is misplaced"),
+            format!("the header gives {w} × {h} cells and {what} left out: if ncols is wrong, the rows after the first are shifted; if nrows is, the grid is cut short"),
         ));
     }
     if rounded > 0 {
@@ -307,7 +314,10 @@ mod tests {
             assert!(r.lost[0].contains("2 × 2 cells") && r.lost[0].contains(said), "{:?}", r.lost);
             assert_eq!(r.lost[0].loss, Some(crate::loss::LossCode::DroppedCells));
         }
-        assert!(read("1 2\n3 4\n\n").lost.is_empty());
+        // blank lines, a DOS end-of-file byte and a remark are no values
+        for clean in ["1 2\n3 4\n\n", "1 2\n3 4\n\u{1a}", "1 2\n3 4\nend of grid\n"] {
+            assert!(read(clean).lost.is_empty(), "{clean:?}");
+        }
     }
 
     #[test]
