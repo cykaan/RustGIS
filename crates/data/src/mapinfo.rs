@@ -166,6 +166,23 @@ fn region_counted(rings: Vec<Vec<Coord>>, short: &mut usize) -> Option<Geometry>
     (!polys.is_empty()).then_some(Geometry::Polygon(polys))
 }
 
+/// The parts of a collection that are of its first part's kind, as one geometry, and whether it had
+/// others.
+fn first_kind(parts: Vec<Geometry>) -> (Option<Geometry>, bool) {
+    let mut others = false;
+    let mut parts = parts.into_iter();
+    let mut kept = parts.next();
+    for part in parts {
+        match (&mut kept, part) {
+            (Some(Geometry::Line(kept)), Geometry::Line(more)) => kept.extend(more),
+            (Some(Geometry::Polygon(kept)), Geometry::Polygon(more)) => kept.extend(more),
+            (Some(Geometry::MultiPoint(kept)), Geometry::MultiPoint(more)) => kept.extend(more),
+            _ => others = true,
+        }
+    }
+    (kept, others)
+}
+
 fn ellipse(x1: f64, y1: f64, x2: f64, y2: f64) -> Geometry {
     let (cx, cy, rx, ry) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0, (x2 - x1).abs() / 2.0, (y2 - y1).abs() / 2.0);
     let ring: Vec<Coord> = (0..=72)
@@ -267,14 +284,13 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     let mut error = None;
     let (mut arcs, mut texts, mut short_parts, mut short_rings, mut empty_objects) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut missing_parts = 0usize;
-    // A `Collection`'s parts still to come, and those read: a region, a polyline and a multipoint
-    // at most, each written as the object of its name.
+    // A `Collection`'s parts still to come, and those read.
     let mut collection: Option<(usize, Vec<Geometry>)> = None;
-    let mut mixed = 0usize;
-    let mut close = |parts: Vec<Geometry>| {
-        let kind = parts.first().map(Geometry::kind);
-        mixed += usize::from(parts.iter().any(|g| Some(g.kind()) != kind));
-        parts.into_iter().next()
+    let mut mixed_collections = 0usize;
+    let mut finish_collection = |parts: Vec<Geometry>| {
+        let (geometry, others) = first_kind(parts);
+        mixed_collections += usize::from(others);
+        geometry
     };
     while i < w.len() {
         let kw = up(i);
@@ -286,8 +302,8 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
         // A collection ends with its last part, or at an object that can't be one.
         if let Some((left, parts)) = collection.take_if(|(left, _)| *left == 0 || !matches!(kw.as_str(), "REGION" | "PLINE" | "MULTIPOINT"))
         {
-            missing_parts += left;
-            geoms.push(close(parts));
+            missing_parts = missing_parts.saturating_add(left);
+            geoms.push(finish_collection(parts));
         }
         if kw == "COLLECTION"
             && let Some(n) = count(i + 1)
@@ -371,15 +387,16 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
                 i = next;
             }
             None => {
-                error = Some(format!("object {} ({kw}) couldn't be read; the objects after it are left out", geoms.len() + 1));
+                let part = if collection.is_some() { " in a Collection" } else { "" };
+                error = Some(format!("object {} ({kw}{part}) couldn't be read; the objects after it are left out", geoms.len() + 1));
                 break;
             }
         }
     }
     // One cut short by the end of the file, not by an object in it that can't be read.
     if let (Some((left, parts)), None) = (collection, &error) {
-        missing_parts += left;
-        geoms.push(close(parts));
+        missing_parts = missing_parts.saturating_add(left);
+        geoms.push(finish_collection(parts));
     }
     use crate::loss::LossCode::{DroppedGeometry, DroppedRing};
     for (count, one, many, code) in [
@@ -408,7 +425,7 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
             DroppedRing,
         ),
         (
-            mixed,
+            mixed_collections,
             "MapInfo collection kept only its first kind of geometry (points, lines or polygons)",
             "MapInfo collections kept only their first kind of geometry (points, lines or polygons)",
             DroppedGeometry,
@@ -583,6 +600,17 @@ mod tests {
             (format!("Collection 1\n{region}"), Some(polygon.clone()), vec![]),
             (format!("Collection 1\n{line}"), Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]])), vec![]),
             ("Collection 0\n".into(), None, vec![]),
+            // More than one part of a kind: all are kept.
+            (
+                format!("Collection 3\n{points}{line}{points}"),
+                Some(Geometry::MultiPoint(vec![Coord::new(5.0, 5.0), Coord::new(6.0, 6.0), Coord::new(5.0, 5.0), Coord::new(6.0, 6.0)])),
+                vec![one],
+            ),
+            (
+                format!("Collection 2\n{line}{line}"),
+                Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]; 2])),
+                vec![],
+            ),
             (format!("Collection 2\n{region}"), Some(polygon.clone()), vec!["1 part a MapInfo collection says it has isn't in the file"]),
         ] {
             for (last, objects) in [(false, format!("{object}Point 9 9\n")), (true, format!("Point 9 9\n{object}"))] {
@@ -595,10 +623,15 @@ mod tests {
                 assert!(report.messages.iter().all(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)));
             }
         }
+        // Counts no file could hold are said, not added past what a number holds.
+        let huge = usize::MAX;
+        let (ds, report) = read(&format!("Data\nCollection {huge}\nCollection {huge}\nPoint 1 1\n"), None, "c").unwrap();
+        assert_eq!(ds.features.len(), 3);
+        assert!(report.messages[0].starts_with(&huge.to_string()), "{:?}", report.messages);
         // A part that can't be read is said as the collection.
         let (ds, report) = read(&format!("Data\nPoint 1 1\nCollection 2\n{region}Pline 2 0 x\nPoint 2 2\n"), None, "c").unwrap();
         assert_eq!(ds.features.len(), 1);
-        assert!(report.messages.iter().any(|m| m.contains("object 2 (PLINE) couldn't be read")), "{:?}", report.messages);
+        assert!(report.messages.iter().any(|m| m.contains("object 2 (PLINE in a Collection) couldn't be read")), "{:?}", report.messages);
     }
 
     /// An object that can't be read ends the read: the objects after it are left out, said as
