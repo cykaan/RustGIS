@@ -49,6 +49,9 @@ pub struct GpkgSource {
     table: String,
     geom: String,
     pk: Option<String>,
+    /// Whether rows are numbered as they are read: a view (or a `WITHOUT ROWID` table) with no
+    /// column to be its key and no rowid to read.
+    numbered: bool,
     row_order: RowOrder,
     rtree: Option<String>,
     /// Native bounds for an index on a single integer key, with a usable table order.
@@ -370,6 +373,7 @@ impl GpkgSource {
         // Columns: the primary key, the geometry and the attribute fields.
         let mut pk = None;
         let mut key_columns = 0usize;
+        let mut first_column = None;
         let mut fields = Vec::new();
         // The columns with no field type (BLOB), which reading leaves out.
         let mut left_out = Vec::new();
@@ -381,6 +385,7 @@ impl GpkgSource {
             for c in cols.filter_map(std::result::Result::ok) {
                 let (name, decl, is_pk) = c;
                 key_columns += usize::from(is_pk > 0);
+                first_column.get_or_insert_with(|| name.clone());
                 if name.eq_ignore_ascii_case(&geom) {
                     continue;
                 }
@@ -394,13 +399,29 @@ impl GpkgSource {
                 }
             }
         }
-        let row_order = row_order(&conn, &table).map_err(err)?;
+        // A view has no primary key to list, and SQLite gives it no rowid either (#6021). Its first
+        // column is its key when it holds what GeoPackage's requirement 150 asks of it, an integer
+        // of its own in every row; the rows are numbered as they are read otherwise.
+        let mut numbered = false;
+        // Neither way gives an order to fetch rows in, so such a layer is read by a scan.
+        let keyless = pk.is_none() && conn.prepare(&format!("SELECT rowid FROM {}", quote(&table))).is_err();
+        if keyless {
+            let first = fields.first().filter(|f| f.ty == FieldType::Integer && first_column.as_ref() == Some(&f.name));
+            if first.is_some_and(|f| holds_keys(&conn, &table, &f.name)) {
+                pk = Some(fields.remove(0).name);
+            } else {
+                numbered = true;
+                notes
+                    .push("no single-column integer key: features are numbered as read, so their ids can change from one read to the next");
+            }
+        }
+        let row_order = if keyless { RowOrder::Scan } else { row_order(&conn, &table).map_err(err)? };
         // Looked up without regard to case, as SQLite names are; the real name is kept.
         let rtree_name = format!("rtree_{table}_{geom}");
         let rtree: Option<String> = conn
             .query_row("SELECT name FROM sqlite_master WHERE lower(name) = lower(?1) AND type = 'table'", [&rtree_name], |r| r.get(0))
             .ok()
-            .filter(|_| pk.is_some());
+            .filter(|_| pk.is_some() && !keyless);
         let declared: Option<Extent> = conn
             .query_row("SELECT min_x, min_y, max_x, max_y FROM gpkg_contents WHERE table_name = ?1", [&table], |r| {
                 Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<f64>>(2)?, r.get::<_, Option<f64>>(3)?))
@@ -463,6 +484,7 @@ impl GpkgSource {
             table,
             geom,
             pk,
+            numbered,
             row_order,
             rtree,
             complete_bounds,
@@ -826,7 +848,12 @@ impl GpkgSource {
 
     /// The key, the geometry and `fields`.
     fn select_list_of(&self, fields: &[Field]) -> String {
-        let mut cols = vec![self.pk.as_deref().map(quote).unwrap_or_else(|| "rowid".into()), quote(&self.geom)];
+        let key = match &self.pk {
+            Some(pk) => quote(pk),
+            None if self.numbered => "row_number() OVER ()".into(),
+            None => "rowid".into(),
+        };
+        let mut cols = vec![key, quote(&self.geom)];
         cols.extend(fields.iter().map(|f| quote(&f.name)));
         cols.join(", ")
     }
@@ -1632,6 +1659,14 @@ const SQLITE_LENGTH_MAX: i32 = i32::MAX;
 /// limit.
 fn cell_cap(room: usize) -> i32 {
     i32::try_from(room).unwrap_or(SQLITE_LENGTH_MAX)
+}
+
+/// Whether every row of `table` has an integer of its own in `column`, so it can be the key. A
+/// view that can't be read has none: reading it then says why.
+fn holds_keys(conn: &Connection, table: &str, column: &str) -> bool {
+    let (table, column) = (quote(table), quote(column));
+    let sql = format!("SELECT COUNT(*) = COUNT(DISTINCT {column}) AND total(typeof({column}) != 'integer') = 0 FROM {table}");
+    conn.query_row(&sql, [], |r| r.get(0)).unwrap_or(false)
 }
 
 /// How to fetch rows of `table` in a scan's order ([`RowOrder`]). Only "no such row" answers a
@@ -2856,6 +2891,69 @@ mod tests {
         assert!(refused.get().unwrap() < 1 << 20, "{:?}", refused.get());
         let (layer, _) = super::super::materialize_up_to(&source, 4 << 20, "row budget").unwrap();
         assert_eq!(layer.features.len(), 1);
+    }
+
+    /// Views are read whatever their first column is called (#6021): by it when it holds an integer
+    /// of its own in every row, as GeoPackage's requirement 150 asks, and with their rows numbered,
+    /// which a notice says, when it doesn't. One that names a column `rowid` is read by it.
+    #[test]
+    fn views_are_read_without_a_column_named_rowid() {
+        use super::{Batch, Extent, Field, FieldType, GpkgSource, Request};
+        use crate::Value;
+        use crate::source::FeatureSource;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cities.gpkg");
+        let mut cities = crate::Dataset::new("cities", crate::GeometryType::Point, vec![Field::new("pop", FieldType::Integer)]);
+        for (x, pop) in [(1.0, 70), (2.0, 80), (3.0, 80)] {
+            cities.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(x, 2.0))), vec![Value::Int(pop)]);
+        }
+        super::write(&cities, &path).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false).unwrap();
+        for (name, columns) in [
+            ("by_fid", "fid, geom, pop"),
+            ("by_ogc_fid", "fid AS OGC_FID, geom, pop"),
+            ("by_rowid", "fid AS rowid, geom, pop"),
+            ("repeated", "pop, geom, fid"),
+            ("missing", "nullif(fid, 2) AS id, geom, pop"),
+            ("geometry_first", "geom, fid, pop"),
+        ] {
+            writer
+                .execute_batch(&format!(
+                    "CREATE VIEW {name} AS SELECT {columns} FROM cities;
+                     INSERT INTO gpkg_contents(table_name, data_type, identifier, srs_id) VALUES ('{name}', 'features', '{name}', 4326);
+                     INSERT INTO gpkg_geometry_columns VALUES ('{name}', 'geom', 'POINT', 4326, 0, 0);"
+                ))
+                .unwrap();
+        }
+        // Keys apart from the rows' numbers, so the ids say which were given.
+        writer.execute_batch("UPDATE cities SET fid = fid + 10").unwrap();
+        drop(writer);
+
+        let around_second = Extent::new(1.5, 1.0, 2.5, 3.0);
+        for (name, ids, numbered, fields) in [
+            ("by_fid", [11, 12, 13], false, &["pop"][..]),
+            ("by_ogc_fid", [11, 12, 13], false, &["pop"]),
+            ("by_rowid", [11, 12, 13], false, &["rowid", "pop"]),
+            ("repeated", [1, 2, 3], true, &["pop", "fid"]),
+            ("missing", [1, 2, 3], true, &["pop"]),
+            ("geometry_first", [1, 2, 3], true, &["fid", "pop"]),
+        ] {
+            let src = GpkgSource::open(&path, Some(name)).unwrap();
+            let named: Vec<&str> = src.info().fields.iter().map(|f| f.name.as_str()).filter(|n| *n != "id").collect();
+            assert_eq!(named, fields, "{name}");
+            assert_eq!(src.info().notes.iter().any(|n| n.as_str().contains("numbered as read")), numbered, "{name}");
+            let given = |batch: &Batch| batch.features.iter().map(|f| f.id).collect::<Vec<_>>();
+            assert_eq!(given(&src.read(&Request::all()).unwrap()), ids, "{name}");
+            // An extent gives a row the id the whole read does.
+            let near = src.read(&Request { extent: Some(around_second), limit: 10, own: None }).unwrap();
+            assert_eq!(given(&near), [ids[1]], "{name}");
+            let (whole, _) = crate::source::materialize(&src).unwrap();
+            assert_eq!(whole.features.len(), 3, "{name}");
+        }
+        // The ordinary table beside them reads as before.
+        let table = GpkgSource::open(&path, Some("cities")).unwrap();
+        assert_eq!(table.read(&Request::all()).unwrap().features.iter().map(|f| f.id).collect::<Vec<_>>(), [11, 12, 13]);
     }
 
     #[test]
