@@ -379,7 +379,7 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
             Some((g, next)) => {
                 match &mut collection {
                     Some((left, parts)) => {
-                        *left -= 1;
+                        *left = left.saturating_sub(1);
                         parts.extend(g);
                     }
                     None => geoms.push(g),
@@ -432,8 +432,8 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
         ),
         (
             missing_parts,
-            "part a MapInfo collection says it has isn't in the file",
-            "parts MapInfo collections say they have aren't in the file",
+            "or more parts a MapInfo collection says it has aren't in the file",
+            "or more parts MapInfo collections say they have aren't in the file",
             DroppedGeometry,
         ),
     ] {
@@ -611,7 +611,11 @@ mod tests {
                 Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]; 2])),
                 vec![],
             ),
-            (format!("Collection 2\n{region}"), Some(polygon.clone()), vec!["1 part a MapInfo collection says it has isn't in the file"]),
+            (
+                format!("Collection 2\n{region}"),
+                Some(polygon.clone()),
+                vec!["1 or more parts a MapInfo collection says it has aren't in the file"],
+            ),
         ] {
             for (last, objects) in [(false, format!("{object}Point 9 9\n")), (true, format!("Point 9 9\n{object}"))] {
                 let mif = format!("Columns 1\nid Integer\nData\n{objects}");
