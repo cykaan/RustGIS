@@ -973,6 +973,10 @@ impl FeatureSource for GpkgSource {
         &self.info
     }
 
+    fn numbers_rows(&self) -> bool {
+        self.numbered
+    }
+
     fn reads_own_box(&self) -> bool {
         true
     }
@@ -2966,6 +2970,7 @@ mod tests {
             let named: Vec<&str> = src.info().fields.iter().map(|f| f.name.as_str()).filter(|n| *n != "id").collect();
             assert_eq!(named, fields, "{name}");
             assert_eq!(src.info().notes.iter().any(|n| n.as_str().contains("numbered as read")), numbered, "{name}");
+            assert_eq!(src.numbers_rows(), numbered, "{name}");
             let given = |batch: &Batch| batch.features.iter().map(|f| f.id).collect::<Vec<_>>();
             assert_eq!(given(&src.read(&Request::all()).unwrap()), ids, "{name}");
             // An extent gives a row the id the whole read does.
